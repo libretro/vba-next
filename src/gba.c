@@ -179,6 +179,7 @@ static void hardware_reset(void)
 		#define THREADED_RENDERER_COUNT 1
 	#endif
 
+	#include <retro_atomic.h>
 	#include "thread.h"
 
 	/* Runtime flag controlling whether the renderer worker thread is
@@ -199,7 +200,7 @@ static void hardware_reset(void)
 	static int batched_publish_idx = 0;
 #endif
 	static uint32_t threaded_gfxinwin_ver[2] = {1, 1};
-	static volatile int threaded_renderer_ready = 0;
+	static int threaded_renderer_ready = 0;
 
 	static void threaded_renderer_loop(void* p);
 	static void threaded_renderer_loop0(void* p);
@@ -207,8 +208,11 @@ static void hardware_reset(void)
 	typedef struct {
 		thread_t renderer_thread_id;
 
-		volatile int renderer_control;
-		volatile int renderer_state;
+		/* 1 while the thread runs, 2 to stop it, and 0 when it did */
+		retro_atomic_int_t renderer_control;
+		/* 1 from when a line is ready to be drawn until it is. The rest of
+		 * this belongs to the thread meanwhile. */
+		retro_atomic_int_t renderer_state;
 		int renderfunc_mode;
 		int renderfunc_type;
 		int vcount;
@@ -254,13 +258,29 @@ static void hardware_reset(void)
 	} renderer_context;
 
 	static void init_renderer_context(renderer_context *ctx) {
-		ctx->renderer_control = 0;
-		ctx->renderer_state = 0;
+		retro_atomic_int_init(&ctx->renderer_control, 0);
+		retro_atomic_int_init(&ctx->renderer_state, 0);
 		ctx->gfxinwin_ver[0] = 0;
 		ctx->gfxinwin_ver[1] = 0;
 	}
 
 	static renderer_context threaded_renderer_contexts[THREADED_RENDERER_COUNT];
+
+	/* The threads read VRAM, the palette and OAM as they are. A line is drawn from
+	 * the start of H-Blank on, which is when programs change them for the next one,
+	 * so before that the lines that were started have to be finished. Work RAM does
+	 * not need it. */
+	static bool renderer_pending = false;
+
+	static void renderer_wait(void) {
+		int u;
+		for(u = 0; u < THREADED_RENDERER_COUNT; ++u)
+			while(retro_atomic_load_acquire_int(&threaded_renderer_contexts[u].renderer_state))
+				SPIN_HINT();
+		renderer_pending = false;
+	}
+
+	#define VIDEO_SYNC() do { if(renderer_pending) renderer_wait(); } while(0)
 
 	/* C89 has no references.  Provide `renderer_ctx` as a textual alias for
 	 * (*_renderer_ctx_) so that the 100+ existing `renderer_ctx.field` use
@@ -317,6 +337,7 @@ static void hardware_reset(void)
 	#define RENDERER_R_WIN_OBJ_Mask     (RENDERER_IO_REGISTERS[REG_WINOUT] >> 8)
 
 #else
+	#define VIDEO_SYNC() ((void)0)
 	#define INIT_RENDERER_CONTEXT(__renderer_idx__) 0
 
     #define RENDERER_BG2C gfxBG2Changed
@@ -1146,6 +1167,7 @@ static INLINE void CPUWriteMemory(uint32_t address, uint32_t value)
 			}
 			break;
 		case 0x05:
+			VIDEO_SYNC();
 			WRITE32LE(paletteRAM + (address & 0x3FC), value);
 			break;
 		case 0x06:
@@ -1156,9 +1178,11 @@ static INLINE void CPUWriteMemory(uint32_t address, uint32_t value)
 				address &= 0x17fff;
 
 
+			VIDEO_SYNC();
 			WRITE32LE(vram + address, value);
 			break;
 		case 0x07:
+			VIDEO_SYNC();
 			WRITE32LE(oam + (address & 0x3fc), value);
 			break;
 		case 0x0D:
@@ -1192,6 +1216,7 @@ static INLINE void CPUWriteHalfWord(uint32_t address, uint16_t value)
 				CPUUpdateRegister(address & 0x3fe, value);
 			break;
 		case 5:
+			VIDEO_SYNC();
 			WRITE16LE(paletteRAM + (address & 0x3fe), value);
 			break;
 		case 6:
@@ -1200,9 +1225,11 @@ static INLINE void CPUWriteHalfWord(uint32_t address, uint16_t value)
 				return;
 			if ((address & 0x18000) == 0x18000)
 				address &= 0x17fff;
+			VIDEO_SYNC();
 			WRITE16LE(vram + address, value);
 			break;
 		case 7:
+			VIDEO_SYNC();
 			WRITE16LE(oam + (address & 0x3fe), value);
 			break;
 		case 8:
@@ -1320,6 +1347,7 @@ static INLINE void CPUWriteByte(uint32_t address, uint8_t b)
 			break;
 		case 5:
 			/* no need to switch */
+			VIDEO_SYNC();
 			*(uint16_t *)(paletteRAM + (address & 0x3FE)) = (b << 8) | b;
 			break;
 		case 6:
@@ -1332,7 +1360,10 @@ static INLINE void CPUWriteByte(uint32_t address, uint8_t b)
 			/* no need to switch */
 			/* byte writes to OBJ VRAM are ignored */
 			if ((address) < objTilesAddress[(R_DISPCNT_Video_Mode+1)>>2])
+			{
+				VIDEO_SYNC();
 				*(uint16_t *)(vram + address) = (b << 8) | b;
+			}
 			break;
 		case 7:
 			/* no need to switch */
@@ -2195,6 +2226,9 @@ static void BIOS_RegisterRamReset(uint32_t flags)
 
 		if(flags & 0x02)
 			memset(internalRAM, 0, 0x7e00);		/* don't clear 0x7e00-0x7fff, clear internal RAM */
+
+		if(flags & 0x1C)
+			VIDEO_SYNC();
 
 		if(flags & 0x04)
 			memset(paletteRAM, 0, 0x400);	/* clear palette RAM */
@@ -3669,7 +3703,7 @@ static INLINE int _ctz_u32_fallback(uint32_t x)
  * are done here, and the others by the slow ones. */
 #define PLAIN_READS    0x1FAC   /* RAM, palette, OAM and ROM but the end */
 #define PLAIN_WRITES   0x00AC   /* RAM, palette and OAM */
-#define PLAIN_WRITES8  0x000C   /* RAM */
+#define PLAIN_RAM      0x000C
 #define IS_PLAIN(region, regions) ((region) < 16 && (((regions) >> (region)) & 1))
 
 #define LOAD_32  0
@@ -3822,17 +3856,23 @@ static int memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32
 	return clockTicks;
 }
 
-static int vramStore(uint32_t address, uint32_t value, int size, int bit32)
+/* Halfwords and words to VRAM, the palette and OAM */
+static int videoStore(uint32_t address, uint32_t value, int size, int bit32)
 {
-	if (!IS_PLAIN_VRAM(address))
+	const uint32_t region = address >> 24;
+	uint8_t *data;
+
+	if (region == 6 && !IS_PLAIN_VRAM(address))
 		return memoryStoreSlow(address, value, size, bit32);
+	VIDEO_SYNC();
+	data = &map[region].address[address & map[region].mask & ~(size / 8 - 1)];
 	if (size == 32)
 	{
-		WRITE32LE((uint32_t *)&vram[address & 0x1FFFC], value);
-		return 2 + plainTicks(6, memoryWait32[6], bit32);
+		WRITE32LE((uint32_t *)data, value);
+		return 2 + plainTicks(region, memoryWait32[region], bit32);
 	}
-	WRITE16LE((uint16_t *)&vram[address & 0x1FFFE], value);
-	return 2 + plainTicks(6, memoryWait[6], bit32);
+	WRITE16LE((uint16_t *)data, value);
+	return 2 + plainTicks(region, memoryWait[region], bit32);
 }
 
 static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
@@ -3841,10 +3881,10 @@ static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 	const uint32_t region = address >> 24;
 	uint8_t *data;
 
-	if (!IS_PLAIN(region, size == 8 ? PLAIN_WRITES8 : PLAIN_WRITES))
+	if (!IS_PLAIN(region, PLAIN_RAM))
 	{
-		if (size != 8 && region == 6)
-			return vramStore(address, value, size, bit32);
+		if (size != 8 && region - 5 <= 2)
+			return videoStore(address, value, size, bit32);
 		return memoryStoreSlow(address, value, size, bit32);
 	}
 
@@ -4006,6 +4046,8 @@ static int blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t 
 		const uint32_t mask = map[region].mask;
 		const int count = LIST_COUNT(list);
 
+		if (region >= 5)
+			VIDEO_SYNC();
 		WRITE32LE((uint32_t *)&data[address & mask],
 			(list == 0x8000) ? bus.reg[15].I + 4 : bus.reg[CTZ_U32(list)].I);
 		*base = end;
@@ -8166,7 +8208,7 @@ void ThreadedRendererStart(void)
 
 	for(u = 0; u < THREADED_RENDERER_COUNT; ++u)
    {
-      threaded_renderer_contexts[u].renderer_control = 1;
+      retro_atomic_store_release_int(&threaded_renderer_contexts[u].renderer_control, 1);
 
       threaded_renderer_contexts[u].renderer_thread_id =
          thread_run((u == 0) ? threaded_renderer_loop0 : threaded_renderer_loop, (void*)(intptr_t)(u),
@@ -8185,8 +8227,9 @@ void ThreadedRendererStop(void)
    if(!g_threaded_renderer_enabled)
       return;
 
+   VIDEO_SYNC();
    for(u = 0; u < THREADED_RENDERER_COUNT; ++u)
-      threaded_renderer_contexts[u].renderer_control = 2;
+      retro_atomic_store_release_int(&threaded_renderer_contexts[u].renderer_control, 2);
 
    /* Wait for renderer threads to acknowledge the stop request. Yield rather
     * than spin: on in-order PPC the busy-spin contended L2 with the renderer
@@ -8195,7 +8238,7 @@ void ThreadedRendererStop(void)
    {
       int still_running = 0;
       for(u = 0; u < THREADED_RENDERER_COUNT; ++u)
-         if(threaded_renderer_contexts[u].renderer_control == 2)
+         if(retro_atomic_load_acquire_int(&threaded_renderer_contexts[u].renderer_control) == 2)
             still_running = 1;
       if (!still_running)
          break;
@@ -8471,7 +8514,7 @@ static INLINE void renderer_process_line(int renderer_idx)
 
 	gfxDrawLine(renderer_idx, renderer_ctx.renderfunc_mode, renderer_ctx.renderfunc_type);
 
-	renderer_ctx.renderer_state = 0;
+	retro_atomic_store_release_int(&renderer_ctx.renderer_state, 0);
 }
 
 static void threaded_renderer_loop0(void* p) {
@@ -8486,15 +8529,15 @@ static void threaded_renderer_loop0(void* p) {
 	 * vulkan_frame's SetWindowTextW title update deadlocks against the
 	 * main thread's spin-wait in postRender), and libretro's contract
 	 * already requires the callback to run on the retro_run thread. */
-	while(renderer_ctx.renderer_control == 1) {
-		if(renderer_ctx.renderer_state == 0) {
+	while(retro_atomic_load_acquire_int(&renderer_ctx.renderer_control) == 1) {
+		if(retro_atomic_load_acquire_int(&renderer_ctx.renderer_state) == 0) {
 			SPIN_HINT();
 			continue;
 		}
 		renderer_process_line(renderer_idx);
 	}
 
-	renderer_ctx.renderer_control = 0; /*loop is terminated. */
+	retro_atomic_store_release_int(&renderer_ctx.renderer_control, 0); /*loop is terminated. */
 }
 
 static void threaded_renderer_loop(void* p) {
@@ -8504,15 +8547,15 @@ static void threaded_renderer_loop(void* p) {
 	if(renderer_idx < 1 || renderer_idx > 3)
 		return;
 
-	while(renderer_ctx.renderer_control == 1) {
-		if(renderer_ctx.renderer_state == 0) {
+	while(retro_atomic_load_acquire_int(&renderer_ctx.renderer_control) == 1) {
+		if(retro_atomic_load_acquire_int(&renderer_ctx.renderer_state) == 0) {
 			SPIN_HINT();
 			continue;
 		}
 		renderer_process_line(renderer_idx);
 	}
 
-	renderer_ctx.renderer_control = 0; /*loop is terminated. */
+	retro_atomic_store_release_int(&renderer_ctx.renderer_control, 0); /*loop is terminated. */
 }
 
 /* The renderer has a copy of where the backgrounds are in this line, and this
@@ -8548,7 +8591,7 @@ static void postRender() {
 #else
 	INIT_RENDERER_CONTEXT(threaded_renderer_idx);
 
-	while(threaded_renderer_contexts[threaded_renderer_idx].renderer_state)
+	while(retro_atomic_load_acquire_int(&threaded_renderer_contexts[threaded_renderer_idx].renderer_state))
 		SPIN_HINT();
 #endif
 
@@ -8674,11 +8717,12 @@ static void postRender() {
 	/* No state=1 publish: in batched mode each context is private until
 	 * end-of-frame, when the renderer drains all 160 in one pass. */
 #else
-	renderer_ctx.renderer_state = 1;
+	retro_atomic_store_release_int(&renderer_ctx.renderer_state, 1);
+	renderer_pending = g_threaded_renderer_enabled != 0;
 #endif
 
 	/*notify screen is done. */
-	if(renderer_ctx.vcount == 159) threaded_renderer_ready = 1;
+	if(io_registers[REG_VCOUNT] == 159) threaded_renderer_ready = 1;
 
 #ifdef PER_FRAME_BATCHED
 	/* Advance per-line publish index; clamp at 159 for safety in case a
@@ -8970,6 +9014,8 @@ static bool dmaPlain(uint32_t s, uint32_t d, uint32_t si, uint32_t di,
 	dest = dmaMemory(d, bytes, true);
 	if (!src || !dest)
 		return false;
+	if ((d >> 24) >= 5)
+		VIDEO_SYNC();
 
 	if (si == 0)
 	{
@@ -10251,13 +10297,9 @@ updateLoop:
 							 * frontend's title-update path (SetWindowTextW ->
 							 * SendMessageW) deadlocks if called from a worker
 							 * while the main thread is spinning in postRender.
-							 * In threaded mode the worker may still be processing
-							 * the line-159 publish, so spin-wait for renderer_state
-							 * to drain first; in sync mode the inline
-							 * renderer_process_line above already cleared it. */
-							int idx = (threaded_renderer_idx + THREADED_RENDERER_COUNT - 1) % THREADED_RENDERER_COUNT;
-							while(threaded_renderer_contexts[idx].renderer_state)
-								SPIN_HINT();
+							 * In threaded mode the last lines may still be drawn,
+							 * by any of the threads. */
+							VIDEO_SYNC();
 							threaded_renderer_ready = 0;
 							systemDrawScreen();
 						}

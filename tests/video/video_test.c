@@ -562,6 +562,117 @@ static int check_scene(const char *what, u32 scene)
    return 0;
 }
 
+#if THREADED_RENDERER
+/* Changes a part of the memory that lines are drawn from, in one of the ways that
+ * a program has: 1 KB at a time, which is all of the palette or OAM */
+static void change_memory(u32 how, u32 address)
+{
+   u32 from = 0x02000000, i;
+
+   switch (how)
+   {
+      case 0:
+         doDMA(&from, &address, 4, 4, 0x100, 1);
+         break;
+      case 1:
+         doDMA(&from, &address, 4, (u32)-4, 1, 0);
+         break;
+      case 2:
+         for (i = 0; i < 0x400; i += 4)
+            CPUWriteMemory(address + i, 0);
+         break;
+      case 3:
+         for (i = 0; i < 0x400; i += 2)
+            CPUWriteHalfWord(address + i, 0);
+         break;
+      case 4:
+         for (i = 0; i < 0x400; i++)
+            CPUWriteByte(address + i, 0);
+         break;
+      case 5:
+         for (i = 0; i < 0x400; i += 4)
+            armStore32(address + i, 0);
+         break;
+      case 6:
+         for (i = 0; i < 0x400; i += 2)
+            thumbStore16(address + i, 0);
+         break;
+      case 7:
+         for (i = 0; i < 8; i++)
+            bus.reg[i].I = 0;
+         for (i = 0; i < 0x400; i += 32)
+            blockStore(0xFF, address + i, &bus.reg[8].I, 0);
+         break;
+   }
+}
+
+/* What a program writes right after the start of H-Blank does not change the line
+ * that a thread draws since then. */
+static int check_threads(void)
+{
+   static const u32 places[4] =
+      { 0x05000000, 0x07000000, 0x06000000, 0x06010000 };
+   static u16 lines[160 * PIX_BUFFER_SCREEN_WIDTH];
+   static u8 old_vram[0x20000], old_palette[0x400], old_oam[0x400];
+   u32 scene, y, fails = 0;
+
+   /* The memory map is made by CPUReset, which this test does not need */
+   map[2].address = workRAM;
+   map[2].mask = 0x3FFFF;
+   map[5].address = paletteRAM;
+   map[5].mask = 0x3FF;
+   map[6].address = vram;
+   map[6].mask = 0x1FFFF;
+   map[7].address = oam;
+   map[7].mask = 0x3FF;
+   memset(workRAM, 0, 0x400);
+   g_threaded_renderer_enabled = 1;
+   ThreadedRendererStart();
+   for (scene = 0; scene < 64; scene++)
+   {
+      const u32 how   = scene % 8;
+      const u32 place = places[(scene / 8) % 4];
+
+      random_scene(scene % 6, 64, 1, 0);
+      load_scene();
+      for (y = 0; y < 160; y++)
+      {
+         io_registers[REG_VCOUNT] = y;
+         postRender();
+         VIDEO_SYNC();
+      }
+      memcpy(lines, pix, sizeof(lines));
+      memcpy(old_vram, vram, sizeof(old_vram));
+      memcpy(old_palette, paletteRAM, sizeof(old_palette));
+      memcpy(old_oam, oam, sizeof(old_oam));
+
+      load_scene();
+      for (y = 0; y < 160; y++)
+      {
+         io_registers[REG_VCOUNT] = y;
+         postRender();
+         change_memory(how, place);
+         VIDEO_SYNC();
+         memcpy(vram, old_vram, sizeof(old_vram));
+         memcpy(paletteRAM, old_palette, sizeof(old_palette));
+         memcpy(oam, old_oam, sizeof(old_oam));
+      }
+      if (memcmp(lines, pix, sizeof(lines)))
+      {
+         printf("FAIL threads: a write of kind %u to %08x changed a line that was "
+               "started\n", how, place);
+         fails++;
+      }
+   }
+   threaded_renderer_ready = 0;
+   ThreadedRendererStop();
+   g_threaded_renderer_enabled = 0;
+   if (!fails)
+      printf("ok   writes while a thread draws a line\n");
+   return fails != 0;
+}
+#endif
+
 int main(void)
 {
    static const struct {
@@ -621,6 +732,10 @@ int main(void)
          break;
    printf("%s forced blank\n", x < 240 ? "FAIL" : "ok  ");
    failed += (x < 240);
+
+#if THREADED_RENDERER
+   failed += check_threads();
+#endif
 
    CPUCleanUp();
    if (failed)
