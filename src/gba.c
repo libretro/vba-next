@@ -677,7 +677,6 @@ static graphics_t graphics;
 static memoryMap map[256];
 /* What a program finds where there is no memory: instructions that do nothing */
 static uint32_t unmappedMemory = 0;
-static int clockTicks;
 
 static int romSize = 0x2000000;
 static bool gfxInWin[2][240];
@@ -2738,8 +2737,9 @@ static void CPUSoftwareInterrupt(int comment)
  #define offset offset_
 #endif
 
-static void cpuUnknownInsn(void)
+static int cpuUnknownInsn(void)
 {
+	int clockTicks = 0;
 	const uint32_t PC = bus.reg[15].I;
 	const bool savedArmState = armState;
 
@@ -2756,12 +2756,13 @@ static void cpuUnknownInsn(void)
 	bus.armNextPC = 0x04;
 	ARM_PREFETCH;
 	bus.reg[15].I += 4;
+	return clockTicks;
 }
 
-static void armUnknownInsn(uint32_t opcode)
+static int armUnknownInsn(uint32_t opcode)
 {
 	(void)opcode;
-	cpuUnknownInsn();
+	return cpuUnknownInsn();
 }
 
 /* Common macros ////////////////////////////////////////////////////////// */
@@ -3232,25 +3233,25 @@ static void armUnknownInsn(uint32_t opcode)
 #define MODECHANGE_YES if(armMode != (bus.reg[17].I & 0x1f)) CPUSwitchMode(bus.reg[17].I & 0x1f, false, true);
 
 #define DEFINE_ALU_INSN_C(CODE1, CODE2, OP, MODECHANGE) \
-  static  void arm##CODE1##0(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_LSL_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##1(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_LSL_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##2(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_LSR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##3(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_LSR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##4(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_ASR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##5(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_ASR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##6(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_ROR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##7(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_ROR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE2##0(uint32_t opcode) { ALU_INSN(ALU_INIT_C, VALUE_IMM_C,     OP_##OP, MODECHANGE_##MODECHANGE, 0); }
+  static  int arm##CODE1##0(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_LSL_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##1(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_LSL_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##2(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_LSR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##3(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_LSR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##4(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_ASR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##5(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_ASR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##6(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_ROR_IMM_C, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##7(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_ROR_REG_C, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE2##0(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_C, VALUE_IMM_C,     OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }
 #define DEFINE_ALU_INSN_NC(CODE1, CODE2, OP, MODECHANGE) \
-  static  void arm##CODE1##0(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_LSL_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##1(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_LSL_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##2(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_LSR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##3(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_LSR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##4(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_ASR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##5(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_ASR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE1##6(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_ROR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); }\
-  static  void arm##CODE1##7(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_ROR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); }\
-  static  void arm##CODE2##0(uint32_t opcode) { ALU_INSN(ALU_INIT_NC, VALUE_IMM_NC,     OP_##OP, MODECHANGE_##MODECHANGE, 0); }
+  static  int arm##CODE1##0(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_LSL_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##1(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_LSL_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##2(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_LSR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##3(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_LSR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##4(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_ASR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##5(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_ASR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE1##6(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_ROR_IMM_NC, OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }\
+  static  int arm##CODE1##7(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_ROR_REG_NC, OP_##OP, MODECHANGE_##MODECHANGE, 1); return clockTicks; }\
+  static  int arm##CODE2##0(uint32_t opcode) { int clockTicks = 0; ALU_INSN(ALU_INIT_NC, VALUE_IMM_NC,     OP_##OP, MODECHANGE_##MODECHANGE, 0); return clockTicks; }
 
 /* AND */
 DEFINE_ALU_INSN_NC(00, 20, AND,  NO)
@@ -3371,40 +3372,41 @@ DEFINE_ALU_INSN_C (1F, 3F, MVNS, YES)
 #define OP_SMLAL OP_MLAL(int64_t, int32_t)
 
 /* MUL Rd, Rm, Rs */
-static  void arm009(uint32_t opcode) { MUL_INSN(OP_MUL, SETCOND_NONE, 1); }
+static  int arm009(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_MUL, SETCOND_NONE, 1); return clockTicks; }
 /* MULS Rd, Rm, Rs */
-static  void arm019(uint32_t opcode) { MUL_INSN(OP_MUL, SETCOND_MUL, 1); }
+static  int arm019(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_MUL, SETCOND_MUL, 1); return clockTicks; }
 
 /* MLA Rd, Rm, Rs, Rn */
-static  void arm029(uint32_t opcode) { MUL_INSN(OP_MLA, SETCOND_NONE, 2); }
+static  int arm029(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_MLA, SETCOND_NONE, 2); return clockTicks; }
 /* MLAS Rd, Rm, Rs, Rn */
-static  void arm039(uint32_t opcode) { MUL_INSN(OP_MLA, SETCOND_MUL, 2); }
+static  int arm039(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_MLA, SETCOND_MUL, 2); return clockTicks; }
 
 /* UMULL RdLo, RdHi, Rn, Rs */
-static  void arm089(uint32_t opcode) { MUL_INSN(OP_UMULL, SETCOND_NONE, 2); }
+static  int arm089(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_UMULL, SETCOND_NONE, 2); return clockTicks; }
 /* UMULLS RdLo, RdHi, Rn, Rs */
-static  void arm099(uint32_t opcode) { MUL_INSN(OP_UMULL, SETCOND_MULL, 2); }
+static  int arm099(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_UMULL, SETCOND_MULL, 2); return clockTicks; }
 
 /* UMLAL RdLo, RdHi, Rn, Rs */
-static  void arm0A9(uint32_t opcode) { MUL_INSN(OP_UMLAL, SETCOND_NONE, 3); }
+static  int arm0A9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_UMLAL, SETCOND_NONE, 3); return clockTicks; }
 /* UMLALS RdLo, RdHi, Rn, Rs */
-static  void arm0B9(uint32_t opcode) { MUL_INSN(OP_UMLAL, SETCOND_MULL, 3); }
+static  int arm0B9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_UMLAL, SETCOND_MULL, 3); return clockTicks; }
 
 /* SMULL RdLo, RdHi, Rm, Rs */
-static  void arm0C9(uint32_t opcode) { MUL_INSN(OP_SMULL, SETCOND_NONE, 2); }
+static  int arm0C9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_SMULL, SETCOND_NONE, 2); return clockTicks; }
 /* SMULLS RdLo, RdHi, Rm, Rs */
-static  void arm0D9(uint32_t opcode) { MUL_INSN(OP_SMULL, SETCOND_MULL, 2); }
+static  int arm0D9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_SMULL, SETCOND_MULL, 2); return clockTicks; }
 
 /* SMLAL RdLo, RdHi, Rm, Rs */
-static  void arm0E9(uint32_t opcode) { MUL_INSN(OP_SMLAL, SETCOND_NONE, 3); }
+static  int arm0E9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_SMLAL, SETCOND_NONE, 3); return clockTicks; }
 /* SMLALS RdLo, RdHi, Rm, Rs */
-static  void arm0F9(uint32_t opcode) { MUL_INSN(OP_SMLAL, SETCOND_MULL, 3); }
+static  int arm0F9(uint32_t opcode) { int clockTicks = 0; MUL_INSN(OP_SMLAL, SETCOND_MULL, 3); return clockTicks; }
 
 /* Misc instructions ////////////////////////////////////////////////////// */
 
 /* SWP Rd, Rm, [Rn] */
-static  void arm109(uint32_t opcode)
+static  int arm109(uint32_t opcode)
 {
+	int clockTicks = 0;
 	int dataticks_value;
 	uint32_t address = bus.reg[(opcode >> 16) & 15].I;
 	uint32_t temp = CPUReadMemory(address);
@@ -3414,11 +3416,13 @@ static  void arm109(uint32_t opcode)
 	bus.busPrefetch = false;
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
 /* SWPB Rd, Rm, [Rn] */
-static  void arm149(uint32_t opcode)
+static  int arm149(uint32_t opcode)
 {
+	int clockTicks = 0;
 	uint32_t dataticks_value;
 	uint32_t address = bus.reg[(opcode >> 16) & 15].I;
 	uint32_t temp = CPUReadByte(address);
@@ -3428,32 +3432,38 @@ static  void arm149(uint32_t opcode)
 	bus.busPrefetch = false;
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
 /* MRS Rd, CPSR */
-static  void arm100(uint32_t opcode)
+static  int arm100(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FFF0FFF) == 0x010F0000)
 	{
 		CPU_UPDATE_CPSR();
 		bus.reg[(opcode >> 12) & 0x0F].I = bus.reg[16].I;
 	}
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* MRS Rd, SPSR */
-static  void arm140(uint32_t opcode)
+static  int arm140(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FFF0FFF) == 0x014F0000)
 		bus.reg[(opcode >> 12) & 0x0F].I = bus.reg[17].I;
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* MSR CPSR_fields, Rm */
-static  void arm120(uint32_t opcode)
+static  int arm120(uint32_t opcode)
 {
+	int clockTicks = 0;
     if ((opcode & 0x0FF0FFF0) == 0x0120F000)
     {
 	    uint32_t value;
@@ -3482,12 +3492,14 @@ static  void arm120(uint32_t opcode)
 	    }
     }
     else
-	    armUnknownInsn(opcode);
+	    clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* MSR SPSR_fields, Rm */
-static  void arm160(uint32_t opcode)
+static  int arm160(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FF0FFF0) == 0x0160F000)
 	{
 		uint32_t value = bus.reg[opcode & 15].I;
@@ -3504,12 +3516,14 @@ static  void arm160(uint32_t opcode)
 		}
 	}
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* MSR CPSR_fields, # */
-static  void arm320(uint32_t opcode)
+static  int arm320(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FF0F000) == 0x0320F000)
 	{
 		uint32_t value;
@@ -3545,12 +3559,14 @@ static  void arm320(uint32_t opcode)
 		}
 	}
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* MSR SPSR_fields, # */
-static  void arm360(uint32_t opcode)
+static  int arm360(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FF0F000) == 0x0360F000) {
 		if (armMode > 0x10 && armMode < 0x1F) {
 			uint32_t value = opcode & 0xFF;
@@ -3569,12 +3585,14 @@ static  void arm360(uint32_t opcode)
 		}
 	}
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* BX Rm */
-static  void arm121(uint32_t opcode)
+static  int arm121(uint32_t opcode)
 {
+	int clockTicks = 0;
 	if ((opcode & 0x0FFFFFF0) == 0x012FFF10) {
 		int base = opcode & 0x0F;
 		bus.busPrefetchCount = 0;
@@ -3595,7 +3613,8 @@ static  void arm121(uint32_t opcode)
 		}
 	}
 	else
-		armUnknownInsn(opcode);
+		clockTicks = armUnknownInsn(opcode);
+	return clockTicks;
 }
 
 /* Portable count-trailing-zeros for a uint32_t. Each LDM/STM iterates over
@@ -3626,9 +3645,9 @@ static INLINE int _ctz_u32_fallback(uint32_t x)
 
 /* Memory access of instructions ////////////////////////////////////////// */
 
-/* All of these set clockTicks to the time of the whole instruction, so that
- * nothing is left to do after them. Aligned accesses to memory that is only that
- * (these regions of 16 MB) are done here, and the others by the slow ones. */
+/* All of these return the time of the whole instruction, so that nothing is left
+ * to do after them. Aligned accesses to memory that is only that
+ * are done here, and the others by the slow ones. */
 #define PLAIN_READS    0x1FAC   /* RAM, palette, OAM and ROM but the end */
 #define PLAIN_WRITES   0x00AC   /* RAM, palette and OAM */
 #define PLAIN_WRITES8  0x000C   /* RAM */
@@ -3674,8 +3693,9 @@ static uint32_t loadSlow(uint32_t address, int kind)
 	}
 }
 
-static void memoryLoadSlow(uint32_t address, uint32_t *dest, int kind, int bit32)
+static int memoryLoadSlow(uint32_t address, uint32_t *dest, int kind, int bit32)
 {
+	int clockTicks = 0;
 	int wait;
 
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
@@ -3684,9 +3704,23 @@ static void memoryLoadSlow(uint32_t address, uint32_t *dest, int kind, int bit32
 		DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
 	clockTicks = 3 + wait + codeTicksAccess(bit32);
+	return clockTicks;
 }
 
-static FORCE_INLINE void memoryLoad(uint32_t address, uint32_t *dest,
+/* Programs wait for registers like VCOUNT and KEYINPUT. Timers are left out, as
+ * their counters are worked out when they are read. */
+static int ioLoad16(uint32_t address, uint32_t *dest, int bit32)
+{
+	const uint32_t offset = address - 0x04000000;
+
+	if (offset >= 0x400 || (offset & 1) || (offset & 0x3F0) == 0x100 ||
+		!ioReadable[offset])
+		return memoryLoadSlow(address, dest, LOAD_U16, bit32);
+	*dest = READ16LE((const uint16_t *)&ioMem[offset]);
+	return 3 + plainTicks(4, memoryWait[4], bit32);
+}
+
+static FORCE_INLINE int memoryLoad(uint32_t address, uint32_t *dest,
 	const int kind, const int bit32)
 {
 	const uint32_t region = address >> 24;
@@ -3698,8 +3732,9 @@ static FORCE_INLINE void memoryLoad(uint32_t address, uint32_t *dest,
 	if (!IS_PLAIN(region, PLAIN_READS) || (address & align) ||
 		(align == 1 && address - 0x080000C4 <= 4))
 	{
-		memoryLoadSlow(address, dest, kind, bit32);
-		return;
+		if (kind == LOAD_U16 && region == 4)
+			return ioLoad16(address, dest, bit32);
+		return memoryLoadSlow(address, dest, kind, bit32);
 	}
 
 	data = &map[region].address[address & map[region].mask];
@@ -3721,12 +3756,13 @@ static FORCE_INLINE void memoryLoad(uint32_t address, uint32_t *dest,
 			*dest = (uint32_t)(int8_t)*data;
 			break;
 	}
-	clockTicks = 3 + plainTicks(region,
+	return 3 + plainTicks(region,
 		kind == LOAD_32 ? memoryWait32[region] : memoryWait[region], bit32);
 }
 
-static void memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32)
+static int memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32)
 {
+	int clockTicks = 0;
 	int wait;
 
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
@@ -3740,9 +3776,10 @@ static void memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit3
 		DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
 	clockTicks = 2 + wait + codeTicksAccess(bit32);
+	return clockTicks;
 }
 
-static FORCE_INLINE void memoryStore(uint32_t address, uint32_t value,
+static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 	const int size, const int bit32)
 {
 	const uint32_t region = address >> 24;
@@ -3750,8 +3787,7 @@ static FORCE_INLINE void memoryStore(uint32_t address, uint32_t value,
 
 	if (!IS_PLAIN(region, size == 8 ? PLAIN_WRITES8 : PLAIN_WRITES))
 	{
-		memoryStoreSlow(address, value, size, bit32);
-		return;
+		return memoryStoreSlow(address, value, size, bit32);
 	}
 
 	data = &map[region].address[address & map[region].mask & ~(size / 8 - 1)];
@@ -3761,28 +3797,28 @@ static FORCE_INLINE void memoryStore(uint32_t address, uint32_t value,
 		WRITE16LE((uint16_t *)data, value);
 	else
 		*data = value;
-	clockTicks = 2 + plainTicks(region,
+	return 2 + plainTicks(region,
 		size == 32 ? memoryWait32[region] : memoryWait[region], bit32);
 }
 
 #define MEMORY_LOAD(name, kind) \
-static void arm##name(uint32_t address, uint32_t *dest) \
+static int arm##name(uint32_t address, uint32_t *dest) \
 { \
-	memoryLoad(address, dest, kind, BITS_32); \
+	return memoryLoad(address, dest, kind, BITS_32); \
 } \
-static void thumb##name(uint32_t address, uint32_t *dest) \
+static int thumb##name(uint32_t address, uint32_t *dest) \
 { \
-	memoryLoad(address, dest, kind, BITS_16); \
+	return memoryLoad(address, dest, kind, BITS_16); \
 }
 
 #define MEMORY_STORE(name, size) \
-static void arm##name(uint32_t address, uint32_t value) \
+static int arm##name(uint32_t address, uint32_t value) \
 { \
-	memoryStore(address, value, size, BITS_32); \
+	return memoryStore(address, value, size, BITS_32); \
 } \
-static void thumb##name(uint32_t address, uint32_t value) \
+static int thumb##name(uint32_t address, uint32_t value) \
 { \
-	memoryStore(address, value, size, BITS_16); \
+	return memoryStore(address, value, size, BITS_16); \
 }
 
 MEMORY_LOAD(Load32, LOAD_32)
@@ -3794,31 +3830,27 @@ MEMORY_STORE(Store32, 32)
 MEMORY_STORE(Store16, 16)
 MEMORY_STORE(Store8, 8)
 
-static FORCE_INLINE void armLoad(uint32_t address, uint32_t *dest, const int kind)
+static FORCE_INLINE int armLoad(uint32_t address, uint32_t *dest, const int kind)
 {
 	switch (kind)
 	{
 		case LOAD_32:
-			armLoad32(address, dest);
-			break;
+			return armLoad32(address, dest);
 		case LOAD_U16:
-			armLoadU16(address, dest);
-			break;
+			return armLoadU16(address, dest);
 		case LOAD_U8:
-			armLoadU8(address, dest);
-			break;
+			return armLoadU8(address, dest);
 		case LOAD_S16:
-			armLoadS16(address, dest);
-			break;
+			return armLoadS16(address, dest);
 		default:
-			armLoadS8(address, dest);
-			break;
+			return armLoadS8(address, dest);
 	}
 }
 
 /* A load into PC, which is a jump */
-static void armLoadPC(uint32_t address, int kind)
+static int armLoadPC(uint32_t address, int kind)
 {
+	int clockTicks = 0;
 	int wait;
 
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
@@ -3833,9 +3865,10 @@ static void armLoadPC(uint32_t address, int kind)
 		DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
 	clockTicks += 3 + wait + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
-/* Several registers: the first access is not sequential. These set clockTicks to
+/* Several registers: the first access is not sequential. These return
  * the time of the data only. */
 #define BLOCK_TICKS(address) \
 	do { \
@@ -3847,12 +3880,11 @@ static void armLoadPC(uint32_t address, int kind)
 	} while (0)
 
 /* The same for all of them in plain memory */
-static INLINE void plainBlockTicks(uint32_t region, int count)
+static INLINE int plainBlockTicks(uint32_t region, int count)
 {
 	const int wait = memoryWait32[region];
 	const int wait_seq = memoryWaitSeq32[region];
 
-	clockTicks = count + wait + (count - 1) * wait_seq;
 	if (region >= 8)
 		bus.busPrefetchCount = 0;
 	else if (bus.busPrefetchCount == 0 && bus.busPrefetchEnable)
@@ -3860,6 +3892,7 @@ static INLINE void plainBlockTicks(uint32_t region, int count)
 		const int fetched = (wait ? wait : 1) + (count - 1) * (wait_seq ? wait_seq : 1);
 		bus.busPrefetchCount = (fetched < 32) ? (1u << fetched) - 1 : 0xFFFFFFFF;
 	}
+	return count + wait + (count - 1) * wait_seq;
 }
 
 #define LIST_COUNT(list) (cpuBitsSet[(list) & 255] + cpuBitsSet[((list) >> 8) & 255])
@@ -3869,8 +3902,9 @@ static INLINE void plainBlockTicks(uint32_t region, int count)
 	(IS_PLAIN((address) >> 24, regions) && \
 	 (((address) + 60) >> 24) == ((address) >> 24))
 
-static void blockLoad(uint32_t list, uint32_t address)
+static int blockLoad(uint32_t list, uint32_t address)
 {
+	int clockTicks = 0;
 	if (list && IS_PLAIN_BLOCK(address, PLAIN_READS))
 	{
 		const uint32_t region = address >> 24;
@@ -3885,7 +3919,7 @@ static void blockLoad(uint32_t list, uint32_t address)
 			address += 4;
 			list &= list - 1;
 		} while (list);
-		plainBlockTicks(region, count);
+		clockTicks = plainBlockTicks(region, count);
 	}
 	else
 	{
@@ -3898,12 +3932,14 @@ static void blockLoad(uint32_t list, uint32_t address)
 			BLOCK_TICKS(address);
 		}
 	}
+	return clockTicks;
 }
 
 /* The base register is written after the first store, so it is stored as it was
  * only if it is the first one. */
-static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t end)
+static int blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t end)
 {
+	int clockTicks = 0;
 	if (list && IS_PLAIN_BLOCK(address, PLAIN_WRITES))
 	{
 		const uint32_t region = address >> 24;
@@ -3920,7 +3956,7 @@ static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t
 			WRITE32LE((uint32_t *)&data[address & mask],
 				(list == 0x8000) ? bus.reg[15].I + 4 : bus.reg[CTZ_U32(list)].I);
 		}
-		plainBlockTicks(region, count);
+		clockTicks = plainBlockTicks(region, count);
 	}
 	else
 	{
@@ -3935,6 +3971,7 @@ static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t
 			*base = end;
 		}
 	}
+	return clockTicks;
 }
 
 /* Load/store ///////////////////////////////////////////////////////////// */
@@ -4000,16 +4037,16 @@ static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t
     WRITEBACK1;                                         \
     value = bus.reg[dest].I;                            \
     WRITEBACK2;                                         \
-    STORE(address, value);
+    clockTicks = STORE(address, value);
 
 /* A load into the base register replaces what is written back */
 #define LDR(CALC_OFFSET, CALC_ADDRESS, KIND, WRITEBACK) \
     LDRSTR_INIT(CALC_OFFSET, CALC_ADDRESS);             \
     WRITEBACK;                                          \
     if (dest == 15)                                     \
-        armLoadPC(address, KIND);                       \
+        clockTicks = armLoadPC(address, KIND);          \
     else                                                \
-        armLoad(address, &bus.reg[dest].I, KIND);
+        clockTicks = armLoad(address, &bus.reg[dest].I, KIND);
 #define STR_POSTDEC(CALC_OFFSET, STORE_DATA) \
   STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTDEC)
 #define STR_POSTINC(CALC_OFFSET, STORE_DATA) \
@@ -4036,347 +4073,347 @@ static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t
   LDR(CALC_OFFSET, ADDRESS_PREINC, LOAD_DATA, WRITEBACK_PRE)
 
 /* STRH Rd, [Rn], -Rm */
-static  void arm00B(uint32_t opcode) { STR_POSTDEC(OFFSET_REG, OP_STRH); }
+static  int arm00B(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn], #-offset */
-static  void arm04B(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM8, OP_STRH); }
+static  int arm04B(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_IMM8, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn], Rm */
-static  void arm08B(uint32_t opcode) { STR_POSTINC(OFFSET_REG, OP_STRH); }
+static  int arm08B(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn], #offset */
-static  void arm0CB(uint32_t opcode) { STR_POSTINC(OFFSET_IMM8, OP_STRH); }
+static  int arm0CB(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_IMM8, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, -Rm] */
-static  void arm10B(uint32_t opcode) { STR_PREDEC(OFFSET_REG, OP_STRH); }
+static  int arm10B(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, -Rm]! */
-static  void arm12B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_REG, OP_STRH); }
+static  int arm12B(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, -#offset] */
-static  void arm14B(uint32_t opcode) { STR_PREDEC(OFFSET_IMM8, OP_STRH); }
+static  int arm14B(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_IMM8, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, -#offset]! */
-static  void arm16B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM8, OP_STRH); }
+static  int arm16B(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_IMM8, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, Rm] */
-static  void arm18B(uint32_t opcode) { STR_PREINC(OFFSET_REG, OP_STRH); }
+static  int arm18B(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, Rm]! */
-static  void arm1AB(uint32_t opcode) { STR_PREINC_WB(OFFSET_REG, OP_STRH); }
+static  int arm1AB(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_REG, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, #offset] */
-static  void arm1CB(uint32_t opcode) { STR_PREINC(OFFSET_IMM8, OP_STRH); }
+static  int arm1CB(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_IMM8, OP_STRH); return clockTicks; }
 /* STRH Rd, [Rn, #offset]! */
-static  void arm1EB(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM8, OP_STRH); }
+static  int arm1EB(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_IMM8, OP_STRH); return clockTicks; }
 
 /* LDRH Rd, [Rn], -Rm */
-static  void arm01B(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRH); }
+static  int arm01B(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn], #-offset */
-static  void arm05B(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRH); }
+static  int arm05B(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn], Rm */
-static  void arm09B(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRH); }
+static  int arm09B(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn], #offset */
-static  void arm0DB(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRH); }
+static  int arm0DB(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, -Rm] */
-static  void arm11B(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRH); }
+static  int arm11B(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, -Rm]! */
-static  void arm13B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRH); }
+static  int arm13B(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, -#offset] */
-static  void arm15B(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRH); }
+static  int arm15B(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, -#offset]! */
-static  void arm17B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRH); }
+static  int arm17B(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, Rm] */
-static  void arm19B(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRH); }
+static  int arm19B(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, Rm]! */
-static  void arm1BB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRH); }
+static  int arm1BB(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_REG, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, #offset] */
-static  void arm1DB(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRH); }
+static  int arm1DB(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 /* LDRH Rd, [Rn, #offset]! */
-static  void arm1FB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRH); }
+static  int arm1FB(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_IMM8, OP_LDRH); return clockTicks; }
 
 /* LDRSB Rd, [Rn], -Rm */
-static  void arm01D(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSB); }
+static  int arm01D(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn], #-offset */
-static  void arm05D(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSB); }
+static  int arm05D(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn], Rm */
-static  void arm09D(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSB); }
+static  int arm09D(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn], #offset */
-static  void arm0DD(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSB); }
+static  int arm0DD(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, -Rm] */
-static  void arm11D(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSB); }
+static  int arm11D(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, -Rm]! */
-static  void arm13D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSB); }
+static  int arm13D(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, -#offset] */
-static  void arm15D(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSB); }
+static  int arm15D(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, -#offset]! */
-static  void arm17D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSB); }
+static  int arm17D(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, Rm] */
-static  void arm19D(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSB); }
+static  int arm19D(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, Rm]! */
-static  void arm1BD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSB); }
+static  int arm1BD(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_REG, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, #offset] */
-static  void arm1DD(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSB); }
+static  int arm1DD(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 /* LDRSB Rd, [Rn, #offset]! */
-static  void arm1FD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSB); }
+static  int arm1FD(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSB); return clockTicks; }
 
 /* LDRSH Rd, [Rn], -Rm */
-static  void arm01F(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSH); }
+static  int arm01F(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn], #-offset */
-static  void arm05F(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSH); }
+static  int arm05F(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn], Rm */
-static  void arm09F(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSH); }
+static  int arm09F(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn], #offset */
-static  void arm0DF(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSH); }
+static  int arm0DF(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, -Rm] */
-static  void arm11F(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSH); }
+static  int arm11F(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, -Rm]! */
-static  void arm13F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSH); }
+static  int arm13F(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, -#offset] */
-static  void arm15F(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSH); }
+static  int arm15F(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, -#offset]! */
-static  void arm17F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSH); }
+static  int arm17F(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, Rm] */
-static  void arm19F(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSH); }
+static  int arm19F(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, Rm]! */
-static  void arm1BF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSH); }
+static  int arm1BF(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_REG, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, #offset] */
-static  void arm1DF(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSH); }
+static  int arm1DF(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 /* LDRSH Rd, [Rn, #offset]! */
-static  void arm1FF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSH); }
+static  int arm1FF(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSH); return clockTicks; }
 
 /* STR[T] Rd, [Rn], -# */
 /* Note: STR and STRT do the same thing on the GBA (likewise for LDR/LDRT etc) */
-static  void arm400(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STR); }
+static  int arm400(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR[T] Rd, [Rn], -# */
-static  void arm410(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDR); }
+static  int arm410(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STRB[T] Rd, [Rn], -# */
-static  void arm440(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STRB); }
+static  int arm440(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], -# */
-static  void arm450(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDRB); }
+static  int arm450(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_IMM, OP_LDRB); return clockTicks; }
 /* STR[T] Rd, [Rn], # */
-static  void arm480(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STR); }
+static  int arm480(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn], # */
-static  void arm490(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDR); }
+static  int arm490(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STRB[T] Rd, [Rn], # */
-static  void arm4C0(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STRB); }
+static  int arm4C0(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], # */
-static  void arm4D0(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDRB); }
+static  int arm4D0(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_IMM, OP_LDRB); return clockTicks; }
 /* STR Rd, [Rn, -#] */
-static  void arm500(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STR); }
+static  int arm500(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, -#] */
-static  void arm510(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDR); }
+static  int arm510(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STR Rd, [Rn, -#]! */
-static  void arm520(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STR); }
+static  int arm520(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, -#]! */
-static  void arm530(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDR); }
+static  int arm530(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STRB Rd, [Rn, -#] */
-static  void arm540(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STRB); }
+static  int arm540(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, -#] */
-static  void arm550(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDRB); }
+static  int arm550(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_IMM, OP_LDRB); return clockTicks; }
 /* STRB Rd, [Rn, -#]! */
-static  void arm560(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STRB); }
+static  int arm560(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, -#]! */
-static  void arm570(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDRB); }
+static  int arm570(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_IMM, OP_LDRB); return clockTicks; }
 /* STR Rd, [Rn, #] */
-static  void arm580(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STR); }
+static  int arm580(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, #] */
-static  void arm590(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDR); }
+static  int arm590(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STR Rd, [Rn, #]! */
-static  void arm5A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STR); }
+static  int arm5A0(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_IMM, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, #]! */
-static  void arm5B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDR); }
+static  int arm5B0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_IMM, OP_LDR); return clockTicks; }
 /* STRB Rd, [Rn, #] */
-static  void arm5C0(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STRB); }
+static  int arm5C0(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, #] */
-static  void arm5D0(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDRB); }
+static  int arm5D0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_IMM, OP_LDRB); return clockTicks; }
 /* STRB Rd, [Rn, #]! */
-static  void arm5E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STRB); }
+static  int arm5E0(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_IMM, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, #]! */
-static  void arm5F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDRB); }
+static  int arm5F0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_IMM, OP_LDRB); return clockTicks; }
 
 /* STR[T] Rd, [Rn], -Rm, LSL # */
-static  void arm600(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STR); }
+static  int arm600(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], -Rm, LSR # */
-static  void arm602(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STR); }
+static  int arm602(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], -Rm, ASR # */
-static  void arm604(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STR); }
+static  int arm604(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], -Rm, ROR # */
-static  void arm606(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STR); }
+static  int arm606(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR[T] Rd, [Rn], -Rm, LSL # */
-static  void arm610(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDR); }
+static  int arm610(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], -Rm, LSR # */
-static  void arm612(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDR); }
+static  int arm612(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], -Rm, ASR # */
-static  void arm614(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDR); }
+static  int arm614(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], -Rm, ROR # */
-static  void arm616(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDR); }
+static  int arm616(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STRB[T] Rd, [Rn], -Rm, LSL # */
-static  void arm640(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STRB); }
+static  int arm640(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], -Rm, LSR # */
-static  void arm642(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STRB); }
+static  int arm642(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], -Rm, ASR # */
-static  void arm644(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STRB); }
+static  int arm644(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], -Rm, ROR # */
-static  void arm646(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STRB); }
+static  int arm646(uint32_t opcode) { int clockTicks = 0; STR_POSTDEC(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], -Rm, LSL # */
-static  void arm650(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDRB); }
+static  int arm650(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], -Rm, LSR # */
-static  void arm652(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDRB); }
+static  int arm652(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], -Rm, ASR # */
-static  void arm654(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDRB); }
+static  int arm654(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn], -Rm, ROR # */
-static  void arm656(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDRB); }
+static  int arm656(uint32_t opcode) { int clockTicks = 0; LDR_POSTDEC(OFFSET_ROR, OP_LDRB); return clockTicks; }
 /* STR[T] Rd, [Rn], Rm, LSL # */
-static  void arm680(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STR); }
+static  int arm680(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], Rm, LSR # */
-static  void arm682(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STR); }
+static  int arm682(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], Rm, ASR # */
-static  void arm684(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STR); }
+static  int arm684(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR[T] Rd, [Rn], Rm, ROR # */
-static  void arm686(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STR); }
+static  int arm686(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR[T] Rd, [Rn], Rm, LSL # */
-static  void arm690(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDR); }
+static  int arm690(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], Rm, LSR # */
-static  void arm692(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDR); }
+static  int arm692(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], Rm, ASR # */
-static  void arm694(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDR); }
+static  int arm694(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR[T] Rd, [Rn], Rm, ROR # */
-static  void arm696(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDR); }
+static  int arm696(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STRB[T] Rd, [Rn], Rm, LSL # */
-static  void arm6C0(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STRB); }
+static  int arm6C0(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], Rm, LSR # */
-static  void arm6C2(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STRB); }
+static  int arm6C2(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], Rm, ASR # */
-static  void arm6C4(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STRB); }
+static  int arm6C4(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB[T] Rd, [Rn], Rm, ROR # */
-static  void arm6C6(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STRB); }
+static  int arm6C6(uint32_t opcode) { int clockTicks = 0; STR_POSTINC(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], Rm, LSL # */
-static  void arm6D0(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDRB); }
+static  int arm6D0(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], Rm, LSR # */
-static  void arm6D2(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDRB); }
+static  int arm6D2(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], Rm, ASR # */
-static  void arm6D4(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDRB); }
+static  int arm6D4(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB[T] Rd, [Rn], Rm, ROR # */
-static  void arm6D6(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDRB); }
+static  int arm6D6(uint32_t opcode) { int clockTicks = 0; LDR_POSTINC(OFFSET_ROR, OP_LDRB); return clockTicks; }
 /* STR Rd, [Rn, -Rm, LSL #] */
-static  void arm700(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STR); }
+static  int arm700(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, LSR #] */
-static  void arm702(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STR); }
+static  int arm702(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, ASR #] */
-static  void arm704(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STR); }
+static  int arm704(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, ROR #] */
-static  void arm706(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STR); }
+static  int arm706(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, LSL #] */
-static  void arm710(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDR); }
+static  int arm710(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, LSR #] */
-static  void arm712(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDR); }
+static  int arm712(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, ASR #] */
-static  void arm714(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDR); }
+static  int arm714(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, ROR #] */
-static  void arm716(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDR); }
+static  int arm716(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, LSL #]! */
-static  void arm720(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STR); }
+static  int arm720(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, LSR #]! */
-static  void arm722(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STR); }
+static  int arm722(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, ASR #]! */
-static  void arm724(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STR); }
+static  int arm724(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, -Rm, ROR #]! */
-static  void arm726(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STR); }
+static  int arm726(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, LSL #]! */
-static  void arm730(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDR); }
+static  int arm730(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, LSR #]! */
-static  void arm732(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDR); }
+static  int arm732(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, ASR #]! */
-static  void arm734(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDR); }
+static  int arm734(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, -Rm, ROR #]! */
-static  void arm736(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDR); }
+static  int arm736(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, LSL #] */
-static  void arm740(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STRB); }
+static  int arm740(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, LSR #] */
-static  void arm742(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STRB); }
+static  int arm742(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, ASR #] */
-static  void arm744(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STRB); }
+static  int arm744(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, ROR #] */
-static  void arm746(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STRB); }
+static  int arm746(uint32_t opcode) { int clockTicks = 0; STR_PREDEC(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, LSL #] */
-static  void arm750(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDRB); }
+static  int arm750(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, LSR #] */
-static  void arm752(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDRB); }
+static  int arm752(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, ASR #] */
-static  void arm754(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDRB); }
+static  int arm754(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, ROR #] */
-static  void arm756(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDRB); }
+static  int arm756(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC(OFFSET_ROR, OP_LDRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, LSL #]! */
-static  void arm760(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STRB); }
+static  int arm760(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, LSR #]! */
-static  void arm762(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STRB); }
+static  int arm762(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, ASR #]! */
-static  void arm764(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STRB); }
+static  int arm764(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, -Rm, ROR #]! */
-static  void arm766(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STRB); }
+static  int arm766(uint32_t opcode) { int clockTicks = 0; STR_PREDEC_WB(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, LSL #]! */
-static  void arm770(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDRB); }
+static  int arm770(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, LSR #]! */
-static  void arm772(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDRB); }
+static  int arm772(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, ASR #]! */
-static  void arm774(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDRB); }
+static  int arm774(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, -Rm, ROR #]! */
-static  void arm776(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDRB); }
+static  int arm776(uint32_t opcode) { int clockTicks = 0; LDR_PREDEC_WB(OFFSET_ROR, OP_LDRB); return clockTicks; }
 /* STR Rd, [Rn, Rm, LSL #] */
-static  void arm780(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STR); }
+static  int arm780(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, LSR #] */
-static  void arm782(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STR); }
+static  int arm782(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, ASR #] */
-static  void arm784(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STR); }
+static  int arm784(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, ROR #] */
-static  void arm786(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STR); }
+static  int arm786(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, LSL #] */
-static  void arm790(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDR); }
+static  int arm790(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, LSR #] */
-static  void arm792(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDR); }
+static  int arm792(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, ASR #] */
-static  void arm794(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDR); }
+static  int arm794(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, ROR #] */
-static  void arm796(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDR); }
+static  int arm796(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STR Rd, [Rn, Rm, LSL #]! */
-static  void arm7A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STR); }
+static  int arm7A0(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_LSL, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, LSR #]! */
-static  void arm7A2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STR); }
+static  int arm7A2(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_LSR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, ASR #]! */
-static  void arm7A4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STR); }
+static  int arm7A4(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_ASR, OP_STR); return clockTicks; }
 /* STR Rd, [Rn, Rm, ROR #]! */
-static  void arm7A6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STR); }
+static  int arm7A6(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_ROR, OP_STR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, LSL #]! */
-static  void arm7B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDR); }
+static  int arm7B0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_LSL, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, LSR #]! */
-static  void arm7B2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDR); }
+static  int arm7B2(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_LSR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, ASR #]! */
-static  void arm7B4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDR); }
+static  int arm7B4(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_ASR, OP_LDR); return clockTicks; }
 /* LDR Rd, [Rn, Rm, ROR #]! */
-static  void arm7B6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDR); }
+static  int arm7B6(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_ROR, OP_LDR); return clockTicks; }
 /* STRB Rd, [Rn, Rm, LSL #] */
-static  void arm7C0(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STRB); }
+static  int arm7C0(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, LSR #] */
-static  void arm7C2(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STRB); }
+static  int arm7C2(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, ASR #] */
-static  void arm7C4(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STRB); }
+static  int arm7C4(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, ROR #] */
-static  void arm7C6(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STRB); }
+static  int arm7C6(uint32_t opcode) { int clockTicks = 0; STR_PREINC(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, LSL #] */
-static  void arm7D0(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDRB); }
+static  int arm7D0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, LSR #] */
-static  void arm7D2(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDRB); }
+static  int arm7D2(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, ASR #] */
-static  void arm7D4(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDRB); }
+static  int arm7D4(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, ROR #] */
-static  void arm7D6(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDRB); }
+static  int arm7D6(uint32_t opcode) { int clockTicks = 0; LDR_PREINC(OFFSET_ROR, OP_LDRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, LSL #]! */
-static  void arm7E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STRB); }
+static  int arm7E0(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_LSL, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, LSR #]! */
-static  void arm7E2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STRB); }
+static  int arm7E2(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_LSR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, ASR #]! */
-static  void arm7E4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STRB); }
+static  int arm7E4(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_ASR, OP_STRB); return clockTicks; }
 /* STRB Rd, [Rn, Rm, ROR #]! */
-static  void arm7E6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STRB); }
+static  int arm7E6(uint32_t opcode) { int clockTicks = 0; STR_PREINC_WB(OFFSET_ROR, OP_STRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, LSL #]! */
-static  void arm7F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDRB); }
+static  int arm7F0(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_LSL, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, LSR #]! */
-static  void arm7F2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDRB); }
+static  int arm7F2(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_LSR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, ASR #]! */
-static  void arm7F4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDRB); }
+static  int arm7F4(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_ASR, OP_LDRB); return clockTicks; }
 /* LDRB Rd, [Rn, Rm, ROR #]! */
-static  void arm7F6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDRB); }
+static  int arm7F6(uint32_t opcode) { int clockTicks = 0; LDR_PREINC_WB(OFFSET_ROR, OP_LDRB); return clockTicks; }
 
 /* STM/LDM //////////////////////////////////////////////////////////////// */
 
@@ -4395,11 +4432,12 @@ static int userRegister(int reg)
 }
 
 /* LDM: end is what the base register has after it */
-static void armLoadBlock(uint32_t opcode, uint32_t address, uint32_t end)
+static int armLoadBlock(uint32_t opcode, uint32_t address, uint32_t end)
 {
+	int clockTicks = 0;
 	const uint32_t base = (opcode >> 16) & 15;
 
-	blockLoad(opcode & 0xFFFF, address & 0xFFFFFFFC);
+	clockTicks = blockLoad(opcode & 0xFFFF, address & 0xFFFFFFFC);
 	if (opcode & 0x8000)
 	{
 		bus.armNextPC = bus.reg[15].I;
@@ -4410,17 +4448,19 @@ static void armLoadBlock(uint32_t opcode, uint32_t address, uint32_t end)
 	clockTicks += 2 + codeTicksAccess(BITS_32);
 	if (!(opcode & (1u << base)))
 		bus.reg[base].I = end;
+	return clockTicks;
 }
 
 /* LDM with ^: to the registers of the user mode or, with PC, back from an
  * exception */
-static void armLoadBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
+static int armLoadBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 {
+	int clockTicks = 0;
 	const uint32_t base = (opcode >> 16) & 15;
 
 	address &= 0xFFFFFFFC;
 	if (opcode & 0x8000)
-		blockLoad(opcode & 0xFFFF, address);
+		clockTicks = blockLoad(opcode & 0xFFFF, address);
 	else
 	{
 		uint32_t list = opcode & 0xFFFF;
@@ -4454,18 +4494,22 @@ static void armLoadBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 		clockTicks += CLOCKTICKS_UPDATE_TYPE32;
 	}
 	clockTicks += 2 + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
-static void armStoreBlock(uint32_t opcode, uint32_t address, uint32_t end)
+static int armStoreBlock(uint32_t opcode, uint32_t address, uint32_t end)
 {
-	blockStore(opcode & 0xFFFF, address & 0xFFFFFFFC,
+	int clockTicks = 0;
+	clockTicks = blockStore(opcode & 0xFFFF, address & 0xFFFFFFFC,
 		&bus.reg[(opcode >> 16) & 15].I, end);
 	clockTicks += 1 + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
 /* STM with ^: of the registers of the user mode */
-static void armStoreBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
+static int armStoreBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 {
+	int clockTicks = 0;
 	uint32_t list = opcode & 0xFFFF;
 	bool first = true;
 
@@ -4478,6 +4522,7 @@ static void armStoreBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 		bus.reg[(opcode >> 16) & 15].I = end;
 	}
 	clockTicks += 1 + codeTicksAccess(BITS_32);
+	return clockTicks;
 }
 
 /* From the base down or up, and without the base (B) or with it (A) */
@@ -4491,75 +4536,76 @@ static void armStoreBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 #define BLOCK_UP   (BLOCK_BASE + BLOCK_SIZE)
 
 /* STMDA Rn, {Rlist} */
-static  void arm800(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DA, BLOCK_BASE); }
+static  int arm800(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_DA, BLOCK_BASE); }
 /* LDMDA Rn, {Rlist} */
-static  void arm810(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DA, BLOCK_BASE); }
+static  int arm810(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_DA, BLOCK_BASE); }
 /* STMDA Rn!, {Rlist} */
-static  void arm820(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
+static  int arm820(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
 /* LDMDA Rn!, {Rlist} */
-static  void arm830(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
+static  int arm830(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
 /* STMDA Rn, {Rlist}^ */
-static  void arm840(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
+static  int arm840(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
 /* LDMDA Rn, {Rlist}^ */
-static  void arm850(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
+static  int arm850(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
 /* STMDA Rn!, {Rlist}^ */
-static  void arm860(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
+static  int arm860(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
 /* LDMDA Rn!, {Rlist}^ */
-static  void arm870(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
+static  int arm870(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
 /* STMIA Rn, {Rlist} */
-static  void arm880(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IA, BLOCK_BASE); }
+static  int arm880(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_IA, BLOCK_BASE); }
 /* LDMIA Rn, {Rlist} */
-static  void arm890(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IA, BLOCK_BASE); }
+static  int arm890(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_IA, BLOCK_BASE); }
 /* STMIA Rn!, {Rlist} */
-static  void arm8A0(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IA, BLOCK_UP); }
+static  int arm8A0(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_IA, BLOCK_UP); }
 /* LDMIA Rn!, {Rlist} */
-static  void arm8B0(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IA, BLOCK_UP); }
+static  int arm8B0(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_IA, BLOCK_UP); }
 /* STMIA Rn, {Rlist}^ */
-static  void arm8C0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
+static  int arm8C0(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
 /* LDMIA Rn, {Rlist}^ */
-static  void arm8D0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
+static  int arm8D0(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
 /* STMIA Rn!, {Rlist}^ */
-static  void arm8E0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
+static  int arm8E0(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
 /* LDMIA Rn!, {Rlist}^ */
-static  void arm8F0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
+static  int arm8F0(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
 /* STMDB Rn, {Rlist} */
-static  void arm900(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DB, BLOCK_BASE); }
+static  int arm900(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_DB, BLOCK_BASE); }
 /* LDMDB Rn, {Rlist} */
-static  void arm910(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DB, BLOCK_BASE); }
+static  int arm910(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_DB, BLOCK_BASE); }
 /* STMDB Rn!, {Rlist} */
-static  void arm920(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
+static  int arm920(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
 /* LDMDB Rn!, {Rlist} */
-static  void arm930(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
+static  int arm930(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
 /* STMDB Rn, {Rlist}^ */
-static  void arm940(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
+static  int arm940(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
 /* LDMDB Rn, {Rlist}^ */
-static  void arm950(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
+static  int arm950(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
 /* STMDB Rn!, {Rlist}^ */
-static  void arm960(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
+static  int arm960(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
 /* LDMDB Rn!, {Rlist}^ */
-static  void arm970(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
+static  int arm970(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
 /* STMIB Rn, {Rlist} */
-static  void arm980(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IB, BLOCK_BASE); }
+static  int arm980(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_IB, BLOCK_BASE); }
 /* LDMIB Rn, {Rlist} */
-static  void arm990(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IB, BLOCK_BASE); }
+static  int arm990(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_IB, BLOCK_BASE); }
 /* STMIB Rn!, {Rlist} */
-static  void arm9A0(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IB, BLOCK_UP); }
+static  int arm9A0(uint32_t opcode) { return armStoreBlock(opcode, BLOCK_IB, BLOCK_UP); }
 /* LDMIB Rn!, {Rlist} */
-static  void arm9B0(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IB, BLOCK_UP); }
+static  int arm9B0(uint32_t opcode) { return armLoadBlock(opcode, BLOCK_IB, BLOCK_UP); }
 /* STMIB Rn, {Rlist}^ */
-static  void arm9C0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
+static  int arm9C0(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
 /* LDMIB Rn, {Rlist}^ */
-static  void arm9D0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
+static  int arm9D0(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
 /* STMIB Rn!, {Rlist}^ */
-static  void arm9E0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
+static  int arm9E0(uint32_t opcode) { return armStoreBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
 /* LDMIB Rn!, {Rlist}^ */
-static  void arm9F0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
+static  int arm9F0(uint32_t opcode) { return armLoadBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
 
 /* B/BL/SWI and (unimplemented) coproc support //////////////////////////// */
 
 /* B <offset> */
-static  void armA00(uint32_t opcode)
+static  int armA00(uint32_t opcode)
 {
+	int clockTicks = 0;
 	int offset = opcode & 0x00FFFFFF;
 	if (offset & 0x00800000)
 		offset |= 0xFF000000;  /* negative offset */
@@ -4570,11 +4616,13 @@ static  void armA00(uint32_t opcode)
 
 	clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 	bus.busPrefetchCount = 0;
+	return clockTicks;
 }
 
 /* BL <offset> */
-static  void armB00(uint32_t opcode)
+static  int armB00(uint32_t opcode)
 {
+	int clockTicks = 0;
 	int offset = opcode & 0x00FFFFFF;
 	if (offset & 0x00800000)
 		offset |= 0xFF000000;  /* negative offset */
@@ -4586,21 +4634,24 @@ static  void armB00(uint32_t opcode)
 
 	clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 	bus.busPrefetchCount = 0;
+	return clockTicks;
 }
 
 #define armE01 armUnknownInsn
 
 /* SWI <comment> */
-static  void armF00(uint32_t opcode)
+static  int armF00(uint32_t opcode)
 {
+	int clockTicks = 0;
 	clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 	bus.busPrefetchCount = 0;
 	CPUSoftwareInterrupt(opcode & 0x00FFFFFF);
+	return clockTicks;
 }
 
 /* Instruction table ////////////////////////////////////////////////////// */
 
-typedef  void (*insnfunc_t)(uint32_t opcode);
+typedef  int (*insnfunc_t)(uint32_t opcode);
 #define REP16(insn) \
     insn,insn,insn,insn,insn,insn,insn,insn,\
     insn,insn,insn,insn,insn,insn,insn,insn
@@ -4798,19 +4849,13 @@ static void cpuMasterCode(void)
 	uint32_t ext = (joy >> 10);
 	cpuTotalTicks += cheatsCheckKeys(io_registers[REG_P1]^0x3FF, ext);
 }
-
-#define cpuMasterCodeCheck() \
-	if(mastercode == bus.armNextPC && mastercode) \
-		cpuMasterCode()
-#else
-#define cpuMasterCodeCheck() ((void)0)
 #endif
 
 /* Wrapper routine (execution loop) /////////////////////////////////////// */
 
-/* Runs until cpuLoopEnd. Instructions set clockTicks to the time that they take,
- * or leave it at 0 if that is only the fetch of the next one. */
-static void armExecute(void)
+/* Runs until cpuLoopEnd. Instructions return the time that they take, or 0 if
+ * that is only the fetch of the next one. */
+static FORCE_INLINE void armLoop(const int cheats)
 {
 	cpuLoopEnd = cpuNextEvent;
 
@@ -4819,9 +4864,12 @@ static void armExecute(void)
 		const uint32_t opcode = cpuPrefetch0;
 		uint32_t cond;
 		uint32_t pc;
-		int ticks;
+		int ticks = 0;
 
-		cpuMasterCodeCheck();
+#if USE_CHEATS
+		if (cheats && mastercode == bus.armNextPC)
+			cpuMasterCode();
+#endif
 
 		if ((bus.armNextPC & 0x0803FFFF) == 0x08020000)
 			bus.busPrefetchCount = 0x100;
@@ -4833,7 +4881,6 @@ static void armExecute(void)
 		bus.reg[15].I = pc;
 		cpuPrefetch1 = CODE_READ32(pc);
 
-		clockTicks = 0;
 		cond = opcode >> 28;
 		if (cond != 0x0E)
 		{
@@ -4885,24 +4932,35 @@ static void armExecute(void)
 					goto skipped;
 			}
 		}
-		(*armInsnTable[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x0F)])(opcode);
+		ticks = (*armInsnTable[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x0F)])(opcode);
 
 skipped:
-		ticks = clockTicks;
 		if (ticks == 0)
 			ticks = CLOCKTICKS_UPDATE_TYPE32;
 		cpuTotalTicks += ticks;
 	} while (cpuTotalTicks < cpuLoopEnd);
 }
 
+static void armExecute(void)
+{
+#if USE_CHEATS
+	if (mastercode)
+	{
+		armLoop(1);
+		return;
+	}
+#endif
+	armLoop(0);
+}
+
 /*============================================================
 	GBA THUMB CORE
 ============================================================ */
 
-static  void thumbUnknownInsn(uint32_t opcode)
+static  int thumbUnknownInsn(uint32_t opcode)
 {
 	(void)opcode;
-	cpuUnknownInsn();
+	return cpuUnknownInsn();
 }
 
 #define ADDCARRY(a, b, c)    C_FLAG = ADD_CARRY(a, b, c)
@@ -5187,38 +5245,38 @@ static  void thumbUnknownInsn(uint32_t opcode)
 /* Shift instructions ///////////////////////////////////////////////////// */
 
 #define DEFINE_IMM5_INSN(OP,BASE) \
-  static  void thumb##BASE##_00(uint32_t opcode) { IMM5_INSN_0(OP##_0); } \
-  static  void thumb##BASE##_01(uint32_t opcode) { IMM5_INSN(OP, 1); } \
-  static  void thumb##BASE##_02(uint32_t opcode) { IMM5_INSN(OP, 2); } \
-  static  void thumb##BASE##_03(uint32_t opcode) { IMM5_INSN(OP, 3); } \
-  static  void thumb##BASE##_04(uint32_t opcode) { IMM5_INSN(OP, 4); } \
-  static  void thumb##BASE##_05(uint32_t opcode) { IMM5_INSN(OP, 5); } \
-  static  void thumb##BASE##_06(uint32_t opcode) { IMM5_INSN(OP, 6); } \
-  static  void thumb##BASE##_07(uint32_t opcode) { IMM5_INSN(OP, 7); } \
-  static  void thumb##BASE##_08(uint32_t opcode) { IMM5_INSN(OP, 8); } \
-  static  void thumb##BASE##_09(uint32_t opcode) { IMM5_INSN(OP, 9); } \
-  static  void thumb##BASE##_0A(uint32_t opcode) { IMM5_INSN(OP,10); } \
-  static  void thumb##BASE##_0B(uint32_t opcode) { IMM5_INSN(OP,11); } \
-  static  void thumb##BASE##_0C(uint32_t opcode) { IMM5_INSN(OP,12); } \
-  static  void thumb##BASE##_0D(uint32_t opcode) { IMM5_INSN(OP,13); } \
-  static  void thumb##BASE##_0E(uint32_t opcode) { IMM5_INSN(OP,14); } \
-  static  void thumb##BASE##_0F(uint32_t opcode) { IMM5_INSN(OP,15); } \
-  static  void thumb##BASE##_10(uint32_t opcode) { IMM5_INSN(OP,16); } \
-  static  void thumb##BASE##_11(uint32_t opcode) { IMM5_INSN(OP,17); } \
-  static  void thumb##BASE##_12(uint32_t opcode) { IMM5_INSN(OP,18); } \
-  static  void thumb##BASE##_13(uint32_t opcode) { IMM5_INSN(OP,19); } \
-  static  void thumb##BASE##_14(uint32_t opcode) { IMM5_INSN(OP,20); } \
-  static  void thumb##BASE##_15(uint32_t opcode) { IMM5_INSN(OP,21); } \
-  static  void thumb##BASE##_16(uint32_t opcode) { IMM5_INSN(OP,22); } \
-  static  void thumb##BASE##_17(uint32_t opcode) { IMM5_INSN(OP,23); } \
-  static  void thumb##BASE##_18(uint32_t opcode) { IMM5_INSN(OP,24); } \
-  static  void thumb##BASE##_19(uint32_t opcode) { IMM5_INSN(OP,25); } \
-  static  void thumb##BASE##_1A(uint32_t opcode) { IMM5_INSN(OP,26); } \
-  static  void thumb##BASE##_1B(uint32_t opcode) { IMM5_INSN(OP,27); } \
-  static  void thumb##BASE##_1C(uint32_t opcode) { IMM5_INSN(OP,28); } \
-  static  void thumb##BASE##_1D(uint32_t opcode) { IMM5_INSN(OP,29); } \
-  static  void thumb##BASE##_1E(uint32_t opcode) { IMM5_INSN(OP,30); } \
-  static  void thumb##BASE##_1F(uint32_t opcode) { IMM5_INSN(OP,31); }
+  static  int thumb##BASE##_00(uint32_t opcode) { int clockTicks = 0; IMM5_INSN_0(OP##_0); return clockTicks; } \
+  static  int thumb##BASE##_01(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 1); return clockTicks; } \
+  static  int thumb##BASE##_02(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 2); return clockTicks; } \
+  static  int thumb##BASE##_03(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 3); return clockTicks; } \
+  static  int thumb##BASE##_04(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 4); return clockTicks; } \
+  static  int thumb##BASE##_05(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 5); return clockTicks; } \
+  static  int thumb##BASE##_06(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 6); return clockTicks; } \
+  static  int thumb##BASE##_07(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 7); return clockTicks; } \
+  static  int thumb##BASE##_08(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 8); return clockTicks; } \
+  static  int thumb##BASE##_09(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP, 9); return clockTicks; } \
+  static  int thumb##BASE##_0A(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,10); return clockTicks; } \
+  static  int thumb##BASE##_0B(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,11); return clockTicks; } \
+  static  int thumb##BASE##_0C(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,12); return clockTicks; } \
+  static  int thumb##BASE##_0D(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,13); return clockTicks; } \
+  static  int thumb##BASE##_0E(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,14); return clockTicks; } \
+  static  int thumb##BASE##_0F(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,15); return clockTicks; } \
+  static  int thumb##BASE##_10(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,16); return clockTicks; } \
+  static  int thumb##BASE##_11(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,17); return clockTicks; } \
+  static  int thumb##BASE##_12(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,18); return clockTicks; } \
+  static  int thumb##BASE##_13(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,19); return clockTicks; } \
+  static  int thumb##BASE##_14(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,20); return clockTicks; } \
+  static  int thumb##BASE##_15(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,21); return clockTicks; } \
+  static  int thumb##BASE##_16(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,22); return clockTicks; } \
+  static  int thumb##BASE##_17(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,23); return clockTicks; } \
+  static  int thumb##BASE##_18(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,24); return clockTicks; } \
+  static  int thumb##BASE##_19(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,25); return clockTicks; } \
+  static  int thumb##BASE##_1A(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,26); return clockTicks; } \
+  static  int thumb##BASE##_1B(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,27); return clockTicks; } \
+  static  int thumb##BASE##_1C(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,28); return clockTicks; } \
+  static  int thumb##BASE##_1D(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,29); return clockTicks; } \
+  static  int thumb##BASE##_1E(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,30); return clockTicks; } \
+  static  int thumb##BASE##_1F(uint32_t opcode) { int clockTicks = 0; IMM5_INSN(OP,31); return clockTicks; }
 
 /* LSL Rd, Rm, #Imm 5 */
 DEFINE_IMM5_INSN(IMM5_LSL,00)
@@ -5230,24 +5288,24 @@ DEFINE_IMM5_INSN(IMM5_ASR,10)
 /* 3-argument ADD/SUB ///////////////////////////////////////////////////// */
 
 #define DEFINE_REG3_INSN(OP,BASE) \
-  static  void thumb##BASE##_0(uint32_t opcode) { THREEARG_INSN(OP,0); } \
-  static  void thumb##BASE##_1(uint32_t opcode) { THREEARG_INSN(OP,1); } \
-  static  void thumb##BASE##_2(uint32_t opcode) { THREEARG_INSN(OP,2); } \
-  static  void thumb##BASE##_3(uint32_t opcode) { THREEARG_INSN(OP,3); } \
-  static  void thumb##BASE##_4(uint32_t opcode) { THREEARG_INSN(OP,4); } \
-  static  void thumb##BASE##_5(uint32_t opcode) { THREEARG_INSN(OP,5); } \
-  static  void thumb##BASE##_6(uint32_t opcode) { THREEARG_INSN(OP,6); } \
-  static  void thumb##BASE##_7(uint32_t opcode) { THREEARG_INSN(OP,7); }
+  static  int thumb##BASE##_0(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,0); return clockTicks; } \
+  static  int thumb##BASE##_1(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,1); return clockTicks; } \
+  static  int thumb##BASE##_2(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,2); return clockTicks; } \
+  static  int thumb##BASE##_3(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,3); return clockTicks; } \
+  static  int thumb##BASE##_4(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,4); return clockTicks; } \
+  static  int thumb##BASE##_5(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,5); return clockTicks; } \
+  static  int thumb##BASE##_6(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,6); return clockTicks; } \
+  static  int thumb##BASE##_7(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,7); return clockTicks; }
 
 #define DEFINE_IMM3_INSN(OP,BASE) \
-  static  void thumb##BASE##_0(uint32_t opcode) { THREEARG_INSN(OP##_0,0); } \
-  static  void thumb##BASE##_1(uint32_t opcode) { THREEARG_INSN(OP,1); } \
-  static  void thumb##BASE##_2(uint32_t opcode) { THREEARG_INSN(OP,2); } \
-  static  void thumb##BASE##_3(uint32_t opcode) { THREEARG_INSN(OP,3); } \
-  static  void thumb##BASE##_4(uint32_t opcode) { THREEARG_INSN(OP,4); } \
-  static  void thumb##BASE##_5(uint32_t opcode) { THREEARG_INSN(OP,5); } \
-  static  void thumb##BASE##_6(uint32_t opcode) { THREEARG_INSN(OP,6); } \
-  static  void thumb##BASE##_7(uint32_t opcode) { THREEARG_INSN(OP,7); }
+  static  int thumb##BASE##_0(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP##_0,0); return clockTicks; } \
+  static  int thumb##BASE##_1(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,1); return clockTicks; } \
+  static  int thumb##BASE##_2(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,2); return clockTicks; } \
+  static  int thumb##BASE##_3(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,3); return clockTicks; } \
+  static  int thumb##BASE##_4(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,4); return clockTicks; } \
+  static  int thumb##BASE##_5(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,5); return clockTicks; } \
+  static  int thumb##BASE##_6(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,6); return clockTicks; } \
+  static  int thumb##BASE##_7(uint32_t opcode) { int clockTicks = 0; THREEARG_INSN(OP,7); return clockTicks; }
 
 /* ADD Rd, Rs, Rn */
 DEFINE_REG3_INSN(ADD_RD_RS_RN,18)
@@ -5261,78 +5319,79 @@ DEFINE_IMM3_INSN(SUB_RD_RS_O3,1E)
 /* MOV/CMP/ADD/SUB immediate ////////////////////////////////////////////// */
 
 /* MOV R0, #Offset8 */
-static  void thumb20(uint32_t opcode) { MOV_RN_O8(0); }
+static  int thumb20(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(0); return clockTicks; }
 /* MOV R1, #Offset8 */
-static  void thumb21(uint32_t opcode) { MOV_RN_O8(1); }
+static  int thumb21(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(1); return clockTicks; }
 /* MOV R2, #Offset8 */
-static  void thumb22(uint32_t opcode) { MOV_RN_O8(2); }
+static  int thumb22(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(2); return clockTicks; }
 /* MOV R3, #Offset8 */
-static  void thumb23(uint32_t opcode) { MOV_RN_O8(3); }
+static  int thumb23(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(3); return clockTicks; }
 /* MOV R4, #Offset8 */
-static  void thumb24(uint32_t opcode) { MOV_RN_O8(4); }
+static  int thumb24(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(4); return clockTicks; }
 /* MOV R5, #Offset8 */
-static  void thumb25(uint32_t opcode) { MOV_RN_O8(5); }
+static  int thumb25(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(5); return clockTicks; }
 /* MOV R6, #Offset8 */
-static  void thumb26(uint32_t opcode) { MOV_RN_O8(6); }
+static  int thumb26(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(6); return clockTicks; }
 /* MOV R7, #Offset8 */
-static  void thumb27(uint32_t opcode) { MOV_RN_O8(7); }
+static  int thumb27(uint32_t opcode) { int clockTicks = 0; MOV_RN_O8(7); return clockTicks; }
 
 /* CMP R0, #Offset8 */
-static  void thumb28(uint32_t opcode) { CMP_RN_O8(0); }
+static  int thumb28(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(0); return clockTicks; }
 /* CMP R1, #Offset8 */
-static  void thumb29(uint32_t opcode) { CMP_RN_O8(1); }
+static  int thumb29(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(1); return clockTicks; }
 /* CMP R2, #Offset8 */
-static  void thumb2A(uint32_t opcode) { CMP_RN_O8(2); }
+static  int thumb2A(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(2); return clockTicks; }
 /* CMP R3, #Offset8 */
-static  void thumb2B(uint32_t opcode) { CMP_RN_O8(3); }
+static  int thumb2B(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(3); return clockTicks; }
 /* CMP R4, #Offset8 */
-static  void thumb2C(uint32_t opcode) { CMP_RN_O8(4); }
+static  int thumb2C(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(4); return clockTicks; }
 /* CMP R5, #Offset8 */
-static  void thumb2D(uint32_t opcode) { CMP_RN_O8(5); }
+static  int thumb2D(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(5); return clockTicks; }
 /* CMP R6, #Offset8 */
-static  void thumb2E(uint32_t opcode) { CMP_RN_O8(6); }
+static  int thumb2E(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(6); return clockTicks; }
 /* CMP R7, #Offset8 */
-static  void thumb2F(uint32_t opcode) { CMP_RN_O8(7); }
+static  int thumb2F(uint32_t opcode) { int clockTicks = 0; CMP_RN_O8(7); return clockTicks; }
 
 /* ADD R0,#Offset8 */
-static  void thumb30(uint32_t opcode) { ADD_RN_O8(0); }
+static  int thumb30(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(0); return clockTicks; }
 /* ADD R1,#Offset8 */
-static  void thumb31(uint32_t opcode) { ADD_RN_O8(1); }
+static  int thumb31(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(1); return clockTicks; }
 /* ADD R2,#Offset8 */
-static  void thumb32(uint32_t opcode) { ADD_RN_O8(2); }
+static  int thumb32(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(2); return clockTicks; }
 /* ADD R3,#Offset8 */
-static  void thumb33(uint32_t opcode) { ADD_RN_O8(3); }
+static  int thumb33(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(3); return clockTicks; }
 /* ADD R4,#Offset8 */
-static  void thumb34(uint32_t opcode) { ADD_RN_O8(4); }
+static  int thumb34(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(4); return clockTicks; }
 /* ADD R5,#Offset8 */
-static  void thumb35(uint32_t opcode) { ADD_RN_O8(5); }
+static  int thumb35(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(5); return clockTicks; }
 /* ADD R6,#Offset8 */
-static  void thumb36(uint32_t opcode) { ADD_RN_O8(6); }
+static  int thumb36(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(6); return clockTicks; }
 /* ADD R7,#Offset8 */
-static  void thumb37(uint32_t opcode) { ADD_RN_O8(7); }
+static  int thumb37(uint32_t opcode) { int clockTicks = 0; ADD_RN_O8(7); return clockTicks; }
 
 /* SUB R0,#Offset8 */
-static  void thumb38(uint32_t opcode) { SUB_RN_O8(0); }
+static  int thumb38(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(0); return clockTicks; }
 /* SUB R1,#Offset8 */
-static  void thumb39(uint32_t opcode) { SUB_RN_O8(1); }
+static  int thumb39(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(1); return clockTicks; }
 /* SUB R2,#Offset8 */
-static  void thumb3A(uint32_t opcode) { SUB_RN_O8(2); }
+static  int thumb3A(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(2); return clockTicks; }
 /* SUB R3,#Offset8 */
-static  void thumb3B(uint32_t opcode) { SUB_RN_O8(3); }
+static  int thumb3B(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(3); return clockTicks; }
 /* SUB R4,#Offset8 */
-static  void thumb3C(uint32_t opcode) { SUB_RN_O8(4); }
+static  int thumb3C(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(4); return clockTicks; }
 /* SUB R5,#Offset8 */
-static  void thumb3D(uint32_t opcode) { SUB_RN_O8(5); }
+static  int thumb3D(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(5); return clockTicks; }
 /* SUB R6,#Offset8 */
-static  void thumb3E(uint32_t opcode) { SUB_RN_O8(6); }
+static  int thumb3E(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(6); return clockTicks; }
 /* SUB R7,#Offset8 */
-static  void thumb3F(uint32_t opcode) { SUB_RN_O8(7); }
+static  int thumb3F(uint32_t opcode) { int clockTicks = 0; SUB_RN_O8(7); return clockTicks; }
 
 /* ALU operations ///////////////////////////////////////////////////////// */
 
 /* AND Rd, Rs */
-static  void thumb40_0(uint32_t opcode)
+static  int thumb40_0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t val = (bus.reg[dest].I & bus.reg[(opcode >> 3)&7].I);
 
@@ -5341,21 +5400,24 @@ static  void thumb40_0(uint32_t opcode)
   Z_FLAG = val ? false : true;
 
   bus.reg[dest].I = val;
-
+	return clockTicks;
 }
 
 /* EOR Rd, Rs */
-static  void thumb40_1(uint32_t opcode)
+static  int thumb40_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I ^= bus.reg[(opcode >> 3)&7].I;
   N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
+	return clockTicks;
 }
 
 /* LSL Rd, Rs */
-static  void thumb40_2(uint32_t opcode)
+static  int thumb40_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I & 0xFF;
   uint32_t val = value;
@@ -5374,11 +5436,13 @@ static  void thumb40_2(uint32_t opcode)
   N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
   clockTicks = codeTicksAccess(BITS_16)+2;
+	return clockTicks;
 }
 
 /* LSR Rd, Rs */
-static  void thumb40_3(uint32_t opcode)
+static  int thumb40_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I & 0xFF;
   uint32_t val = value;
@@ -5397,11 +5461,13 @@ static  void thumb40_3(uint32_t opcode)
   N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
   clockTicks = codeTicksAccess(BITS_16)+2;
+	return clockTicks;
 }
 
 /* ASR Rd, Rs */
-static  void thumb41_0(uint32_t opcode)
+static  int thumb41_0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I & 0xFF;
 
@@ -5422,27 +5488,33 @@ static  void thumb41_0(uint32_t opcode)
   N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
   clockTicks = codeTicksAccess(BITS_16)+2;
+	return clockTicks;
 }
 
 /* ADC Rd, Rs */
-static  void thumb41_1(uint32_t opcode)
+static  int thumb41_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 0x07;
   uint32_t value = bus.reg[(opcode >> 3)&7].I;
   ADC_RD_RS;
+	return clockTicks;
 }
 
 /* SBC Rd, Rs */
-static  void thumb41_2(uint32_t opcode)
+static  int thumb41_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 0x07;
   uint32_t value = bus.reg[(opcode >> 3)&7].I;
   SBC_RD_RS;
+	return clockTicks;
 }
 
 /* ROR Rd, Rs */
-static  void thumb41_3(uint32_t opcode)
+static  int thumb41_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I & 0xFF;
   uint32_t val = value;
@@ -5458,52 +5530,64 @@ static  void thumb41_3(uint32_t opcode)
   clockTicks = codeTicksAccess(BITS_16)+2;
   N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
+	return clockTicks;
 }
 
 /* TST Rd, Rs */
-static  void thumb42_0(uint32_t opcode)
+static  int thumb42_0(uint32_t opcode)
 {
+	int clockTicks = 0;
   uint32_t value = bus.reg[opcode & 7].I & bus.reg[(opcode >> 3) & 7].I;
   N_FLAG = IS_NEG(value);
   Z_FLAG = value ? false : true;
+	return clockTicks;
 }
 
 /* NEG Rd, Rs */
-static  void thumb42_1(uint32_t opcode)
+static  int thumb42_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   int source = (opcode >> 3) & 7;
   NEG_RD_RS;
+	return clockTicks;
 }
 
 /* CMP Rd, Rs */
-static  void thumb42_2(uint32_t opcode)
+static  int thumb42_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I;
   CMP_RD_RS;
+	return clockTicks;
 }
 
 /* CMN Rd, Rs */
-static  void thumb42_3(uint32_t opcode)
+static  int thumb42_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[(opcode >> 3)&7].I;
   CMN_RD_RS;
+	return clockTicks;
 }
 
 /* ORR Rd, Rs */
-static  void thumb43_0(uint32_t opcode)
+static  int thumb43_0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I |= bus.reg[(opcode >> 3) & 7].I;
   Z_FLAG = bus.reg[dest].I ? false : true;
   N_FLAG = IS_NEG(bus.reg[dest].I);
+	return clockTicks;
 }
 
 /* MUL Rd, Rs */
-static  void thumb43_1(uint32_t opcode)
+static  int thumb43_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest;
   uint32_t rm;
   clockTicks = 1;
@@ -5524,37 +5608,45 @@ static  void thumb43_1(uint32_t opcode)
   clockTicks += codeTicksAccess(BITS_16) + 1;
   Z_FLAG = bus.reg[dest].I ? false : true;
   N_FLAG = IS_NEG(bus.reg[dest].I);
+	return clockTicks;
 }
 
 /* BIC Rd, Rs */
-static  void thumb43_2(uint32_t opcode)
+static  int thumb43_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I &= (~bus.reg[(opcode >> 3) & 7].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
   N_FLAG = IS_NEG(bus.reg[dest].I);
+	return clockTicks;
 }
 
 /* MVN Rd, Rs */
-static  void thumb43_3(uint32_t opcode)
+static  int thumb43_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I = ~bus.reg[(opcode >> 3) & 7].I;
   Z_FLAG = bus.reg[dest].I ? false : true;
   N_FLAG = IS_NEG(bus.reg[dest].I);
+	return clockTicks;
 }
 
 /* High-register instructions and BX ////////////////////////////////////// */
 
 /* ADD Rd, Hs */
-static  void thumb44_1(uint32_t opcode)
+static  int thumb44_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[opcode&7].I += bus.reg[((opcode>>3)&7)+8].I;
+	return clockTicks;
 }
 
 /* ADD Hd, Rs */
-static  void thumb44_2(uint32_t opcode)
+static  int thumb44_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[(opcode&7)+8].I += bus.reg[(opcode>>3)&7].I;
   if((opcode&7) == 7) {
     bus.reg[15].I &= 0xFFFFFFFE;
@@ -5563,11 +5655,13 @@ static  void thumb44_2(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   }
+	return clockTicks;
 }
 
 /* ADD Hd, Hs */
-static  void thumb44_3(uint32_t opcode)
+static  int thumb44_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[(opcode&7)+8].I += bus.reg[((opcode>>3)&7)+8].I;
   if((opcode&7) == 7) {
     bus.reg[15].I &= 0xFFFFFFFE;
@@ -5576,48 +5670,60 @@ static  void thumb44_3(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   }
+	return clockTicks;
 }
 
 /* CMP Rd, Hs */
-static  void thumb45_1(uint32_t opcode)
+static  int thumb45_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = opcode & 7;
   uint32_t value = bus.reg[((opcode>>3)&7)+8].I;
   CMP_RD_RS;
+	return clockTicks;
 }
 
 /* CMP Hd, Rs */
-static  void thumb45_2(uint32_t opcode)
+static  int thumb45_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = (opcode & 7) + 8;
   uint32_t value = bus.reg[(opcode>>3)&7].I;
   CMP_RD_RS;
+	return clockTicks;
 }
 
 /* CMP Hd, Hs */
-static  void thumb45_3(uint32_t opcode)
+static  int thumb45_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   int dest = (opcode & 7) + 8;
   uint32_t value = bus.reg[((opcode>>3)&7)+8].I;
   CMP_RD_RS;
+	return clockTicks;
 }
 
 /* MOV Rd, Rs */
-static  void thumb46_0(uint32_t opcode)
+static  int thumb46_0(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[opcode&7].I = bus.reg[((opcode>>3)&7)].I;
+	return clockTicks;
 }
 
 
 /* MOV Rd, Hs */
-static  void thumb46_1(uint32_t opcode)
+static  int thumb46_1(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[opcode&7].I = bus.reg[((opcode>>3)&7)+8].I;
+	return clockTicks;
 }
 
 /* MOV Hd, Rs */
-static  void thumb46_2(uint32_t opcode)
+static  int thumb46_2(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[(opcode&7)+8].I = bus.reg[(opcode>>3)&7].I;
   if((opcode&7) == 7) {
     bus.reg[15].I &= 0xFFFFFFFE;
@@ -5626,11 +5732,13 @@ static  void thumb46_2(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   }
+	return clockTicks;
 }
 
 /* MOV Hd, Hs */
-static  void thumb46_3(uint32_t opcode)
+static  int thumb46_3(uint32_t opcode)
 {
+	int clockTicks = 0;
   bus.reg[(opcode&7)+8].I = bus.reg[((opcode>>3)&7)+8].I;
   if((opcode&7) == 7) {
     bus.reg[15].I &= 0xFFFFFFFE;
@@ -5639,12 +5747,14 @@ static  void thumb46_3(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   }
+	return clockTicks;
 }
 
 
 /* BX Rs */
-static  void thumb47(uint32_t opcode)
+static  int thumb47(uint32_t opcode)
 {
+	int clockTicks = 0;
 	int base = (opcode >> 3) & 15;
 	bus.busPrefetchCount=0;
 	bus.reg[15].I = bus.reg[base].I;
@@ -5665,13 +5775,15 @@ static  void thumb47(uint32_t opcode)
 		ARM_PREFETCH;
 		clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 	}
+	return clockTicks;
 }
 
 /* Load/store instructions //////////////////////////////////////////////// */
 
 /* LDR R0~R7,[PC, #Imm] */
-static  void thumb48(uint32_t opcode)
+static  int thumb48(uint32_t opcode)
 {
+	int clockTicks = 0;
 	uint32_t address;
 	int dataticks_value;
 	uint8_t regist = (opcode >> 8) & 7;
@@ -5682,221 +5794,241 @@ static  void thumb48(uint32_t opcode)
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* STR Rd, [Rs, Rn] */
-static  void thumb50(uint32_t opcode)
+static  int thumb50(uint32_t opcode)
 {
-	thumbStore32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbStore32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		bus.reg[opcode & 7].I);
 }
 
 /* STRH Rd, [Rs, Rn] */
-static  void thumb52(uint32_t opcode)
+static  int thumb52(uint32_t opcode)
 {
-	thumbStore16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbStore16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		bus.reg[opcode & 7].I);
 }
 
 /* STRB Rd, [Rs, Rn] */
-static  void thumb54(uint32_t opcode)
+static  int thumb54(uint32_t opcode)
 {
-	thumbStore8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbStore8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		bus.reg[opcode & 7].I);
 }
 
 /* LDSB Rd, [Rs, Rn] */
-static  void thumb56(uint32_t opcode)
+static  int thumb56(uint32_t opcode)
 {
-	thumbLoadS8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbLoadS8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		&bus.reg[opcode & 7].I);
 }
 
 /* LDR Rd, [Rs, Rn] */
-static  void thumb58(uint32_t opcode)
+static  int thumb58(uint32_t opcode)
 {
-	thumbLoad32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbLoad32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		&bus.reg[opcode & 7].I);
 }
 
 /* LDRH Rd, [Rs, Rn] */
-static  void thumb5A(uint32_t opcode)
+static  int thumb5A(uint32_t opcode)
 {
-	thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		&bus.reg[opcode & 7].I);
 }
 
 /* LDRB Rd, [Rs, Rn] */
-static  void thumb5C(uint32_t opcode)
+static  int thumb5C(uint32_t opcode)
 {
-	thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		&bus.reg[opcode & 7].I);
 }
 
 /* LDSH Rd, [Rs, Rn] */
-static  void thumb5E(uint32_t opcode)
+static  int thumb5E(uint32_t opcode)
 {
-	thumbLoadS16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+	return thumbLoadS16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
 		&bus.reg[opcode & 7].I);
 }
 
 /* STR Rd, [Rs, #Imm] */
-static  void thumb60(uint32_t opcode)
+static  int thumb60(uint32_t opcode)
 {
-	thumbStore32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
+	return thumbStore32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
 		bus.reg[opcode & 7].I);
 }
 
 /* LDR Rd, [Rs, #Imm] */
-static  void thumb68(uint32_t opcode)
+static  int thumb68(uint32_t opcode)
 {
-	thumbLoad32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
+	return thumbLoad32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
 		&bus.reg[opcode & 7].I);
 }
 
 /* STRB Rd, [Rs, #Imm] */
-static  void thumb70(uint32_t opcode)
+static  int thumb70(uint32_t opcode)
 {
-	thumbStore8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
+	return thumbStore8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
 		bus.reg[opcode & 7].I);
 }
 
 /* LDRB Rd, [Rs, #Imm] */
-static  void thumb78(uint32_t opcode)
+static  int thumb78(uint32_t opcode)
 {
-	thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
+	return thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
 		&bus.reg[opcode & 7].I);
 }
 
 /* STRH Rd, [Rs, #Imm] */
-static  void thumb80(uint32_t opcode)
+static  int thumb80(uint32_t opcode)
 {
-	thumbStore16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
+	return thumbStore16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
 		bus.reg[opcode & 7].I);
 }
 
 /* LDRH Rd, [Rs, #Imm] */
-static  void thumb88(uint32_t opcode)
+static  int thumb88(uint32_t opcode)
 {
-	thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
+	return thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
 		&bus.reg[opcode & 7].I);
 }
 
 /* STR R0~R7, [SP, #Imm] */
-static  void thumb90(uint32_t opcode)
+static  int thumb90(uint32_t opcode)
 {
-	thumbStore32(bus.reg[13].I + (opcode & 255) * 4,
+	return thumbStore32(bus.reg[13].I + (opcode & 255) * 4,
 		bus.reg[(opcode >> 8) & 7].I);
 }
 
 /* LDR R0~R7, [SP, #Imm] */
-static  void thumb98(uint32_t opcode)
+static  int thumb98(uint32_t opcode)
 {
-	thumbLoad32(bus.reg[13].I + (opcode & 255) * 4,
+	return thumbLoad32(bus.reg[13].I + (opcode & 255) * 4,
 		&bus.reg[(opcode >> 8) & 7].I);
 }
 
 /* PC/stack-related /////////////////////////////////////////////////////// */
 
 /* ADD R0~R7, PC, Imm */
-static  void thumbA0(uint32_t opcode)
+static  int thumbA0(uint32_t opcode)
 {
+	int clockTicks = 0;
   uint8_t regist = (opcode >> 8) & 7;
   bus.reg[regist].I = (bus.reg[15].I & 0xFFFFFFFC) + ((opcode&255)<<2);
   clockTicks = 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* ADD R0~R7, SP, Imm */
-static  void thumbA8(uint32_t opcode)
+static  int thumbA8(uint32_t opcode)
 {
+	int clockTicks = 0;
   uint8_t regist = (opcode >> 8) & 7;
   bus.reg[regist].I = bus.reg[13].I + ((opcode&255)<<2);
   clockTicks = 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* ADD SP, Imm */
-static  void thumbB0(uint32_t opcode)
+static  int thumbB0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int offset = (opcode & 127) << 2;
   if(opcode & 0x80)
     offset = -offset;
   bus.reg[13].I += offset;
   clockTicks = 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* Push and pop /////////////////////////////////////////////////////////// */
 
 /* PUSH {Rlist} */
-static  void thumbB4(uint32_t opcode)
+static  int thumbB4(uint32_t opcode)
 {
+	int clockTicks = 0;
 	const uint32_t end = bus.reg[13].I - 4 * cpuBitsSet[opcode & 0xFF];
 
-	blockStore(opcode & 0xFF, end & 0xFFFFFFFC, &bus.reg[13].I, end);
+	clockTicks = blockStore(opcode & 0xFF, end & 0xFFFFFFFC, &bus.reg[13].I, end);
 	clockTicks += 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* PUSH {Rlist, LR} */
-static  void thumbB5(uint32_t opcode)
+static  int thumbB5(uint32_t opcode)
 {
+	int clockTicks = 0;
 	const uint32_t end = bus.reg[13].I - 4 - 4 * cpuBitsSet[opcode & 0xFF];
 
-	blockStore((opcode & 0xFF) | 0x4000, end & 0xFFFFFFFC, &bus.reg[13].I, end);
+	clockTicks = blockStore((opcode & 0xFF) | 0x4000, end & 0xFFFFFFFC, &bus.reg[13].I, end);
 	clockTicks += 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* POP {Rlist} */
-static  void thumbBC(uint32_t opcode)
+static  int thumbBC(uint32_t opcode)
 {
+	int clockTicks = 0;
 	const uint32_t address = bus.reg[13].I;
 
 	bus.reg[13].I = address + 4 * cpuBitsSet[opcode & 0xFF];
-	blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
+	clockTicks = blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
 	clockTicks += 2 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* POP {Rlist, PC} */
-static  void thumbBD(uint32_t opcode)
+static  int thumbBD(uint32_t opcode)
 {
+	int clockTicks = 0;
 	const uint32_t address = bus.reg[13].I;
 
 	bus.reg[13].I = address + 4 + 4 * cpuBitsSet[opcode & 0xFF];
-	blockLoad((opcode & 0xFF) | 0x8000, address & 0xFFFFFFFC);
+	clockTicks = blockLoad((opcode & 0xFF) | 0x8000, address & 0xFFFFFFFC);
 	bus.armNextPC = bus.reg[15].I & 0xFFFFFFFE;
 	bus.reg[15].I = bus.armNextPC + 2;
 	THUMB_PREFETCH;
 	bus.busPrefetchCount = 0;
 	clockTicks += 3 + (codeTicksAccess(BITS_16) << 1);
+	return clockTicks;
 }
 
 /* Load/store multiple //////////////////////////////////////////////////// */
 
 /* STM R0~7!, {Rlist} */
-static  void thumbC0(uint32_t opcode)
+static  int thumbC0(uint32_t opcode)
 {
+	int clockTicks = 0;
 	uint32_t *base = &bus.reg[(opcode >> 8) & 7].I;
 
-	blockStore(opcode & 0xFF, *base & 0xFFFFFFFC, base,
+	clockTicks = blockStore(opcode & 0xFF, *base & 0xFFFFFFFC, base,
 		*base + 4 * cpuBitsSet[opcode & 0xFF]);
 	clockTicks += 1 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* LDM R0~R7!, {Rlist} */
-static  void thumbC8(uint32_t opcode)
+static  int thumbC8(uint32_t opcode)
 {
+	int clockTicks = 0;
 	uint32_t *base = &bus.reg[(opcode >> 8) & 7].I;
 	const uint32_t address = *base;
 
 	/* If it is in the list the load replaces it */
 	*base = address + 4 * cpuBitsSet[opcode & 0xFF];
-	blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
+	clockTicks = blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
 	clockTicks += 2 + codeTicksAccess(BITS_16);
+	return clockTicks;
 }
 
 /* Conditional branches /////////////////////////////////////////////////// */
 
 /* If they are not taken they take the time of the fetch only */
-static void thumbBranch(uint32_t opcode)
+static int thumbBranch(uint32_t opcode)
 {
+	int clockTicks = 0;
 #if !USE_TWEAK_SPEEDHACK
 	clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 #endif
@@ -5910,119 +6042,109 @@ static void thumbBranch(uint32_t opcode)
 	clockTicks += codeTicksAccessSeq16() + codeTicksAccess(BITS_16) + 2;
 #endif
 	bus.busPrefetchCount = 0;
+	return clockTicks;
 }
 
 /* BEQ offset */
-static  void thumbD0(uint32_t opcode)
+static  int thumbD0(uint32_t opcode)
 {
-	if(Z_FLAG)
-		thumbBranch(opcode);
+	return (Z_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BNE offset */
-static  void thumbD1(uint32_t opcode)
+static  int thumbD1(uint32_t opcode)
 {
-	if(!Z_FLAG)
-		thumbBranch(opcode);
+	return (!Z_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BCS offset */
-static  void thumbD2(uint32_t opcode)
+static  int thumbD2(uint32_t opcode)
 {
-	if(C_FLAG)
-		thumbBranch(opcode);
+	return (C_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BCC offset */
-static  void thumbD3(uint32_t opcode)
+static  int thumbD3(uint32_t opcode)
 {
-	if(!C_FLAG)
-		thumbBranch(opcode);
+	return (!C_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BMI offset */
-static  void thumbD4(uint32_t opcode)
+static  int thumbD4(uint32_t opcode)
 {
-	if(N_FLAG)
-		thumbBranch(opcode);
+	return (N_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BPL offset */
-static  void thumbD5(uint32_t opcode)
+static  int thumbD5(uint32_t opcode)
 {
-	if(!N_FLAG)
-		thumbBranch(opcode);
+	return (!N_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BVS offset */
-static  void thumbD6(uint32_t opcode)
+static  int thumbD6(uint32_t opcode)
 {
-	if(V_FLAG)
-		thumbBranch(opcode);
+	return (V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BVC offset */
-static  void thumbD7(uint32_t opcode)
+static  int thumbD7(uint32_t opcode)
 {
-	if(!V_FLAG)
-		thumbBranch(opcode);
+	return (!V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BHI offset */
-static  void thumbD8(uint32_t opcode)
+static  int thumbD8(uint32_t opcode)
 {
-	if(C_FLAG && !Z_FLAG)
-		thumbBranch(opcode);
+	return (C_FLAG && !Z_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BLS offset */
-static  void thumbD9(uint32_t opcode)
+static  int thumbD9(uint32_t opcode)
 {
-	if(!C_FLAG || Z_FLAG)
-		thumbBranch(opcode);
+	return (!C_FLAG || Z_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BGE offset */
-static  void thumbDA(uint32_t opcode)
+static  int thumbDA(uint32_t opcode)
 {
-	if(N_FLAG == V_FLAG)
-		thumbBranch(opcode);
+	return (N_FLAG == V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BLT offset */
-static  void thumbDB(uint32_t opcode)
+static  int thumbDB(uint32_t opcode)
 {
-	if(N_FLAG != V_FLAG)
-		thumbBranch(opcode);
+	return (N_FLAG != V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BGT offset */
-static  void thumbDC(uint32_t opcode)
+static  int thumbDC(uint32_t opcode)
 {
-	if(!Z_FLAG && N_FLAG == V_FLAG)
-		thumbBranch(opcode);
+	return (!Z_FLAG && N_FLAG == V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BLE offset */
-static  void thumbDD(uint32_t opcode)
+static  int thumbDD(uint32_t opcode)
 {
-	if(Z_FLAG || N_FLAG != V_FLAG)
-		thumbBranch(opcode);
+	return (Z_FLAG || N_FLAG != V_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* SWI, B, BL ///////////////////////////////////////////////////////////// */
 
 /* SWI #comment */
-static  void thumbDF(uint32_t opcode)
+static  int thumbDF(uint32_t opcode)
 {
+	int clockTicks = 0;
   clockTicks = 3;
   bus.busPrefetchCount=0;
   CPUSoftwareInterrupt(opcode & 0xFF);
+	return clockTicks;
 }
 
 /* B offset */
-static  void thumbE0(uint32_t opcode)
+static  int thumbE0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int offset = (opcode & 0x3FF) << 1;
   if(opcode & 0x0400)
     offset |= 0xFFFFF800;
@@ -6032,25 +6154,31 @@ static  void thumbE0(uint32_t opcode)
   THUMB_PREFETCH;
   clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   bus.busPrefetchCount=0;
+	return clockTicks;
 }
 
 /* BLL #offset (forward) */
-static  void thumbF0(uint32_t opcode)
+static  int thumbF0(uint32_t opcode)
 {
+	int clockTicks = 0;
   int offset = (opcode & 0x7FF);
   bus.reg[14].I = bus.reg[15].I + (offset << 12);
+	return clockTicks;
 }
 
 /* BLL #offset (backward) */
-static  void thumbF4(uint32_t opcode)
+static  int thumbF4(uint32_t opcode)
 {
+	int clockTicks = 0;
   int offset = (opcode & 0x7FF);
   bus.reg[14].I = bus.reg[15].I + ((offset << 12) | 0xFF800000);
+	return clockTicks;
 }
 
 /* BLH #offset */
-static  void thumbF8(uint32_t opcode)
+static  int thumbF8(uint32_t opcode)
 {
+	int clockTicks = 0;
   int offset = (opcode & 0x7FF);
   uint32_t temp = bus.reg[15].I-2;
   bus.reg[15].I = (bus.reg[14].I + (offset<<1))&0xFFFFFFFE;
@@ -6060,11 +6188,12 @@ static  void thumbF8(uint32_t opcode)
   THUMB_PREFETCH;
   clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
   bus.busPrefetchCount = 0;
+	return clockTicks;
 }
 
 /* Instruction table ////////////////////////////////////////////////////// */
 
-typedef  void (*insnfunc_t)(uint32_t opcode);
+typedef  int (*insnfunc_t)(uint32_t opcode);
 #define thumbUI thumbUnknownInsn
 #define thumbBP thumbUnknownInsn
 
@@ -6203,7 +6332,7 @@ static insnfunc_t thumbInsnTable[1024] =
 /* Wrapper routine (execution loop) /////////////////////////////////////// */
 
 
-static void thumbExecute(void)
+static FORCE_INLINE void thumbLoop(const int cheats)
 {
 	cpuLoopEnd = cpuNextEvent;
 
@@ -6213,7 +6342,10 @@ static void thumbExecute(void)
 		uint32_t pc;
 		int ticks;
 
-		cpuMasterCodeCheck();
+#if USE_CHEATS
+		if (cheats && mastercode == bus.armNextPC)
+			cpuMasterCode();
+#endif
 
 		cpuPrefetch0 = cpuPrefetch1;
 		pc = bus.reg[15].I;
@@ -6222,14 +6354,23 @@ static void thumbExecute(void)
 		bus.reg[15].I = pc;
 		cpuPrefetch1 = CODE_READ16(pc);
 
-		clockTicks = 0;
-		(*thumbInsnTable[opcode >> 6])(opcode);
-
-		ticks = clockTicks;
+		ticks = (*thumbInsnTable[opcode >> 6])(opcode);
 		if (ticks == 0)
 			ticks = CLOCKTICKS_UPDATE_TYPE16;
 		cpuTotalTicks += ticks;
 	} while (cpuTotalTicks < cpuLoopEnd);
+}
+
+static void thumbExecute(void)
+{
+#if USE_CHEATS
+	if (mastercode)
+	{
+		thumbLoop(1);
+		return;
+	}
+#endif
+	thumbLoop(0);
 }
 
 /*============================================================
@@ -8669,99 +8810,135 @@ static void CPUSwitchMode(int mode, bool saveState, bool breakLoop)
 
 
 
+/* The memory of a whole transfer that goes up, or NULL if it is not plain memory
+ * or goes around the end of it */
+static uint8_t *dmaMemory(uint32_t address, uint32_t bytes, bool write)
+{
+	const uint32_t region = address >> 24;
+	uint32_t offset, end;
+
+	if (!IS_PLAIN(region, (write ? PLAIN_WRITES : PLAIN_READS) | (1 << 6)))
+		return NULL;
+	offset = address & map[region].mask;
+	/* VRAM has 96 KB, and what is after them depends on the video mode */
+	end = (region == 6) ? 0x18000 : map[region].mask + 1;
+	if (offset > end || bytes > end - offset)
+		return NULL;
+	/* The clock of cartridges */
+	if (region == 8 && offset < 0xCA && offset + bytes > 0xC4)
+		return NULL;
+	return &map[region].address[offset];
+}
+
+/* Copies or fills at once if it can, and if so returns the last unit */
+static bool dmaPlain(uint32_t s, uint32_t d, uint32_t si, uint32_t di,
+	uint32_t count, uint32_t size, uint32_t *last)
+{
+	const uint32_t bytes = count * size;
+	const uint8_t *src;
+	uint8_t *dest;
+	uint32_t i;
+
+	if (di != size || (si != size && si != 0))
+		return false;
+	d &= ~(size - 1);
+	src = dmaMemory(s, si ? bytes : size, false);
+	dest = dmaMemory(d, bytes, true);
+	if (!src || !dest)
+		return false;
+
+	if (si == 0)
+	{
+		if (size == 4)
+		{
+			const uint32_t value = *(const uint32_t *)src;
+			for (i = 0; i < count; i++)
+				((uint32_t *)dest)[i] = value;
+		}
+		else
+		{
+			const uint16_t value = *(const uint16_t *)src;
+			for (i = 0; i < count; i++)
+				((uint16_t *)dest)[i] = value;
+		}
+	}
+	else
+	{
+		/* What it writes may be read again later */
+		if ((s >> 24) == (d >> 24) && src < dest && dest < src + bytes)
+			return false;
+		memmove(dest, src, bytes);
+	}
+
+	dest += bytes - size;
+	*last = (size == 4) ? READ32LE((const uint32_t *)dest) :
+		READ16LE((const uint16_t *)dest) * 0x10001u;
+	return true;
+}
+
 static void doDMA(uint32_t *p_s, uint32_t *p_d, uint32_t si, uint32_t di, uint32_t c, int transfer32)
 {
 	uint32_t s = *p_s;
 	uint32_t d = *p_d;
-	int sm = s >> 24;
-	int dm = d >> 24;
-	int sw = 0;
-	int dw = 0;
-	int sc = c;
-	int32_t sm_gt_15_mask;
-	int32_t dm_gt_15_mask;
+	const uint32_t size = transfer32 ? 4 : 2;
+	const uint32_t count = c;
+	/* This is done to get the correct waitstates. */
+	const uint32_t sm = (s >> 24) > 15 ? 15 : s >> 24;
+	const uint32_t dm = (d >> 24) > 15 ? 15 : d >> 24;
+	const uint8_t *wait = transfer32 ? memoryWait32 : memoryWait;
+	const uint8_t *wait_seq = transfer32 ? memoryWaitSeq32 : memoryWaitSeq;
 
 	cpuDmaRunning = true;
 	cpuDmaPC = bus.reg[15].I;
 	cpuDmaCount = c;
 
-	/* This is done to get the correct waitstates. */
-	sm_gt_15_mask = ((sm>15) | -(sm>15)) >> 31;
-	dm_gt_15_mask = ((dm>15) | -(dm>15)) >> 31;
-	sm = ((((15) & sm_gt_15_mask) | ((((sm) & ~(sm_gt_15_mask))))));
-	dm = ((((15) & dm_gt_15_mask) | ((((dm) & ~(dm_gt_15_mask))))));
-
-	/*if ((sm>=0x05) && (sm<=0x07) || (dm>=0x05) && (dm <=0x07)) */
-	/*    blank = (((io_registers[REG_DISPSTAT] | ((io_registers[REG_DISPSTAT] >> 1)&1))==1) ?  true : false); */
-
-	if(transfer32)
+	s &= ~(size - 1);
+	if (!transfer32)
 	{
-		s &= 0xFFFFFFFC;
-		if(s < 0x02000000 && (bus.reg[15].I >> 24))
+		si = (uint32_t)((int32_t)si >> 1);
+		di = (uint32_t)((int32_t)di >> 1);
+	}
+
+	if (s < 0x02000000 && (bus.reg[15].I >> 24))
+	{
+		/* The BIOS can not be read: the address stays as it is */
+		for (; c != 0; c--, d += di)
 		{
-			while(c != 0)
-			{
+			if (transfer32)
 				CPUWriteMemory(d, 0);
-				d += di;
-				c--;
-			};
+			else
+				CPUWriteHalfWord(d, 0);
 		}
-		else
+	}
+	else if (dmaPlain(s, d, si, di, c, size, &cpuDmaLast))
+	{
+		s += si * c;
+		d += di * c;
+	}
+	else if (transfer32)
+	{
+		for (; c != 0; c--, d += di, s += si)
 		{
-			while(c != 0)
-			{
-				uint32_t v = CPUReadMemory(s);
-				cpuDmaLast = v;
-				CPUWriteMemory(d, v);
-				d += di;
-				s += si;
-				c--;
-			};
+			const uint32_t value = CPUReadMemory(s);
+			cpuDmaLast = value;
+			CPUWriteMemory(d, value);
 		}
 	}
 	else
 	{
-		s &= 0xFFFFFFFE;
-		si = (int)si >> 1;
-		di = (int)di >> 1;
-		if(s < 0x02000000 && (bus.reg[15].I >> 24))
+		for (; c != 0; c--, d += di, s += si)
 		{
-			while(c != 0)
-			{
-				CPUWriteHalfWord(d, 0);
-				d += di;
-				c--;
-			};
-		}
-		else
-		{
-			while(c != 0)
-			{
-				cpuDmaLast = CPUReadHalfWord(s);
-				CPUWriteHalfWord(d, cpuDmaLast);
-				cpuDmaLast |= cpuDmaLast << 16;
-				d += di;
-				s += si;
-				c--;
-			};
+			cpuDmaLast = CPUReadHalfWord(s);
+			CPUWriteHalfWord(d, cpuDmaLast);
+			cpuDmaLast |= cpuDmaLast << 16;
 		}
 	}
 
 	cpuDmaCount = 0;
 	cpuDmaRunning = false;
 
-	if(transfer32)
-	{
-		sw = 1+memoryWaitSeq32[sm & 15];
-		dw = 1+memoryWaitSeq32[dm & 15];
-		cpuDmaTicksToUpdate += (sw+dw)*(sc-1) + 6 + memoryWait32[sm & 15] + memoryWaitSeq32[dm & 15];
-	}
-	else
-	{
-		sw = 1+memoryWaitSeq[sm & 15];
-		dw = 1+memoryWaitSeq[dm & 15];
-		cpuDmaTicksToUpdate += (sw+dw)*(sc-1) + 6 + memoryWait[sm & 15] + memoryWaitSeq[dm & 15];
-	}
+	cpuDmaTicksToUpdate += (2 + wait_seq[sm] + wait_seq[dm]) * ((int)count - 1) +
+		6 + wait[sm] + wait_seq[dm];
 	*p_s = s;
 	*p_d = d;
 }
@@ -9782,6 +9959,7 @@ void UpdateJoypad(void)
 
 void CPULoop (void)
 {
+	int clockTicks;
 	bool framedone;
 	int timerOverflow = 0;
 	int ticks = 300000;
