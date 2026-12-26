@@ -675,6 +675,8 @@ static bus_t bus;
 static graphics_t graphics;
 
 static memoryMap map[256];
+/* What a program finds where there is no memory: instructions that do nothing */
+static uint32_t unmappedMemory = 0;
 static int clockTicks;
 
 static int romSize = 0x2000000;
@@ -4852,7 +4854,7 @@ static  void armA00(uint32_t opcode)
 	int offset = opcode & 0x00FFFFFF;
 	if (offset & 0x00800000)
 		offset |= 0xFF000000;  /* negative offset */
-	bus.reg[15].I += offset<<2;
+	bus.reg[15].I += offset * 4;
 	bus.armNextPC = bus.reg[15].I;
 	bus.reg[15].I += 4;
 	ARM_PREFETCH;
@@ -4868,7 +4870,7 @@ static  void armB00(uint32_t opcode)
 	if (offset & 0x00800000)
 		offset |= 0xFF000000;  /* negative offset */
 	bus.reg[14].I = bus.reg[15].I - 4;
-	bus.reg[15].I += offset<<2;
+	bus.reg[15].I += offset * 4;
 	bus.armNextPC = bus.reg[15].I;
 	bus.reg[15].I += 4;
 	ARM_PREFETCH;
@@ -10106,7 +10108,7 @@ void CPUReset (void)
 
 
 	for(i = 0; i < 256; i++) {
-		map[i].address = 0;
+		map[i].address = (uint8_t *)&unmappedMemory;
 		map[i].mask = 0;
 	}
 
@@ -10130,8 +10132,12 @@ void CPUReset (void)
 	map[9].mask = 0x1FFFFFF;
 	map[10].address = rom;
 	map[10].mask = 0x1FFFFFF;
+	map[11].address = rom;
+	map[11].mask = 0x1FFFFFF;
 	map[12].address = rom;
 	map[12].mask = 0x1FFFFFF;
+	map[13].address = rom;
+	map[13].mask = 0x1FFFFFF;
 	map[14].address = flashSaveMemory;
 	map[14].mask = 0xFFFF;
 
