@@ -228,6 +228,8 @@ static void hardware_reset(void)
 #endif
 
 		uint16_t mosaic;
+		uint16_t colev;
+		uint16_t coly;
 		uint16_t bldmod;
 		uint16_t layers;
 
@@ -286,6 +288,8 @@ static void hardware_reset(void)
 
 	#define RENDERER_IO_REGISTERS renderer_ctx.io_registers
 	#define RENDERER_MOSAIC renderer_ctx.mosaic
+	#define RENDERER_COLEV renderer_ctx.colev
+	#define RENDERER_COLY renderer_ctx.coly
 	#define RENDERER_BLDMOD renderer_ctx.bldmod
 	#define RENDERER_GRAPHICS_LAYERS renderer_ctx.layers
 	#define RENDERER_GFX_IN_WIN renderer_ctx.gfxInWin
@@ -332,6 +336,8 @@ static void hardware_reset(void)
 	#define RENDERER_PALETTE paletteRAM
 	#define RENDERER_IO_REGISTERS io_registers
 	#define RENDERER_MOSAIC MOSAIC
+	#define RENDERER_COLEV COLEV
+	#define RENDERER_COLY COLY
 	#define RENDERER_BLDMOD BLDMOD
 	#define RENDERER_GRAPHICS_LAYERS graphics.layerEnable
 	#define RENDERER_GFX_IN_WIN gfxInWin
@@ -381,32 +387,38 @@ static void hardware_reset(void)
     cpuPrefetch[1] = CPUReadHalfWordQuick(bus.armNextPC+2);\
   }
 
-static INLINE uint32_t gfxIncreaseBrightness(uint32_t color, int coeff) {
-	color = (((color & 0xffff) << 16) | (color & 0xffff)) & 0x3E07C1F;
-	color += ((((0x3E07C1F - color) * coeff) >> 4) & 0x3E07C1F);
-	return (color >> 16) | color;
-}
+/* The three channels with room between them, and a one in each. The hardware
+ * rounds, by adding 8 before it divides by 16, or 7 when it subtracts. */
+#define SPREAD_COLOR(color) ((((color) << 16) | (color)) & SPREAD_MASK)
+#define SPREAD_MASK 0x03E07C1F
+#define SPREAD_ONE  0x00200401
 
-static INLINE uint32_t gfxDecreaseBrightness(uint32_t color, int coeff) {
-	color = (((color & 0xffff) << 16) | (color & 0xffff)) & 0x3E07C1F;
-	color -= (((color * coeff) >> 4) & 0x3E07C1F);
-	return (color >> 16) | color;
-}
-
-static const uint8_t AlphaClampLUT[64] =
+static INLINE uint32_t gfxIncreaseBrightness(uint32_t color, uint32_t factor)
 {
-	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
-	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
-	0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F,
-	0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F
-};
-
-#define GFX_ALPHA_BLEND(color, color2, ca, cb) {                                                         \
-	int r = AlphaClampLUT[(((color & 0x1F) * ca) >> 4) + (((color2 & 0x1F) * cb) >> 4)];                 \
-	int g = AlphaClampLUT[((((color >> 5) & 0x1F) * ca) >> 4) + ((((color2 >> 5) & 0x1F) * cb) >> 4)];   \
-	int b = AlphaClampLUT[((((color >> 10) & 0x1F) * ca) >> 4) + ((((color2 >> 10) & 0x1F) * cb) >> 4)]; \
-	color = (color & 0xFFFF0000) | (b << 10) | (g << 5) | r;	\
+	color = SPREAD_COLOR(color & 0xFFFF);
+	color += (((SPREAD_MASK - color) * factor + SPREAD_ONE * 8) >> 4) & SPREAD_MASK;
+	return (color >> 16) | color;
 }
+
+static INLINE uint32_t gfxDecreaseBrightness(uint32_t color, uint32_t factor)
+{
+	color = SPREAD_COLOR(color & 0xFFFF);
+	color -= ((color * factor + SPREAD_ONE * 7) >> 4) & SPREAD_MASK;
+	return (color >> 16) | color;
+}
+
+static INLINE uint32_t gfxAlphaBlend(uint32_t color, uint32_t color2,
+	uint32_t factor, uint32_t factor2)
+{
+	uint32_t over;
+	color = (SPREAD_COLOR(color & 0xFFFF) * factor +
+		SPREAD_COLOR(color2 & 0xFFFF) * factor2 + SPREAD_ONE * 8) >> 4;
+	/* Channels that are over 31 have the bit above them set */
+	over = color & (SPREAD_ONE << 5);
+	color = (color | (over - (over >> 5))) & SPREAD_MASK;
+	return (color >> 16) | color;
+}
+
 
 static int cpuNextEvent = 0;
 static bool holdState = false;
@@ -6915,6 +6927,7 @@ typedef struct
 	uint32_t column;         /* The first tile, of columns + 1 */
 	uint32_t columns;
 	uint32_t row;            /* The line within the tiles */
+	uint32_t end;            /* The first tile past the VRAM of backgrounds */
 } text_pos;
 
 static FORCE_INLINE uint32_t textTile(const text_pos *pos, uint32_t column)
@@ -6957,7 +6970,7 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 			for(part = 0; part < 8; part += 4)
 			{
 				uint32_t pixels = READ32LE(&data[(tile & 0x400) ? 4 - part : part]);
-				if(!pixels)
+				if(!pixels || (tile & 0x3FF) >= pos->end)
 					continue;
 				if(start == 0 && end == 8)
 				{
@@ -6988,7 +7001,7 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 32 + row * 4];
 			const uint16_t *colors = &palette[(tile >> 12) * 16];
 			uint32_t pixels = READ32LE(data);
-			if(!pixels)
+			if(!pixels || (tile & 0x3FF) >= pos->end)
 				continue;
 			if(start == 0 && end == 8)
 			{
@@ -7037,7 +7050,9 @@ static FORCE_INLINE void drawTextMosaic(const int save, const int windows,
 		const uint32_t col = (tile & 0x400) ? 7 - (at & 7) : at & 7;
 		uint32_t color;
 
-		if(bpp8)
+		if((tile & 0x3FF) >= pos->end)
+			color = 0;
+		else if(bpp8)
 			color = pos->tiles[(tile & 0x3FF) * 64 + row * 8 + col];
 		else
 		{
@@ -7114,6 +7129,8 @@ static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
 	pos.columns = (control & 0x4000) ? 63 : 31;
 	pos.column = (hofs >> 3) & pos.columns;
 	pos.row = line_y & 7;
+	pos.end = (0x10000 - ((control >> 2) & 0x03) * 0x4000) /
+		((control & 0x80) ? 64 : 32);
 
 	drawText[save][windows](mix, &pos, hofs & 7, mosaicX,
 		(control & 0x80) != 0, PAL_U16, bits, 1 << layer);
@@ -7445,11 +7462,15 @@ static const uint8_t obj_sizes[4][4][2] = {
 	{ { 16,  8 }, { 16,  8 }, { 16,  8 }, { 16,  8 } }
 };
 
+/* What pixels of objects have besides the color */
+#define OBJ_SEMI      0x00010000
+#define OBJ_NO_MOSAIC 0x00020000
+#define OBJ_PRIORITY  0x0E000000
+
 /* The objects of a line */
 typedef struct
 {
-	uint32_t pixels[240];    /* Color, 0x10000 if semi-transparent, and the
-	                          * priority << 25. Bit 31 is set without any. */
+	uint32_t pixels[240];    /* Color and flags. Bit 31 is set without any. */
 	uint8_t window[240];     /* Whether it is in the object window */
 	uint32_t blocks[4];      /* For each priority, a bit for each 8 pixels, set if
 	                          * they can have objects of it. Without any object
@@ -7463,7 +7484,7 @@ typedef struct
 	uint32_t *pixels;        /* The line of objects */
 	uint8_t *window;         /* The line of the object window */
 	const uint16_t *palette;
-	uint32_t prio;           /* The priority << 25, and 0x10000 if semi-transparent */
+	uint32_t prio;           /* The flags of its pixels */
 	int left;                /* Where the object starts: from -127 to 239 */
 	int start;               /* The part of it to draw, in the line */
 	int end;
@@ -7483,26 +7504,24 @@ typedef struct
 
 /* Draws a pixel in the line of objects, or in the object window. Objects come
  * from the first to the last one, so one with the same priority as the pixel is
- * below it. Transparent pixels give their priority to the object behind them:
- * behind is not set when there is none that it could change. */
+ * below it. Transparent pixels, also those of the window, give their priority and
+ * mosaic to the object behind them: behind is not set if that can not be seen. */
 static FORCE_INLINE void objPixel(const int window, const int behind,
 	const obj_pos *obj, int x, uint32_t color)
 {
-	if(window)
+	if(color)
 	{
-		if(color)
+		if(window)
 			obj->window[x] = 1;
-	}
-	else if(color)
-	{
-		if(obj->prio < (obj->pixels[x] & 0xFE000000))
+		else if(obj->prio < (obj->pixels[x] & 0xFE000000))
 			obj->pixels[x] = obj->palette[color] | obj->prio;
 	}
 	else if(behind)
 	{
 		const uint32_t pixel = obj->pixels[x];
-		if((obj->prio >> 25) < ((pixel >> 25) & 3))
-			obj->pixels[x] = (pixel & 0xF9FFFFFF) | obj->prio;
+		if(obj->prio < (pixel & 0xFE000000))
+			obj->pixels[x] = (pixel & ~(OBJ_PRIORITY | OBJ_NO_MOSAIC)) |
+				(obj->prio & ~OBJ_SEMI);
 	}
 }
 
@@ -7641,15 +7660,46 @@ DRAW_OBJ(0, 1, 0)
 DRAW_OBJ(0, 1, 1)
 DRAW_OBJ(1, 0, 0)
 DRAW_OBJ(1, 0, 1)
+DRAW_OBJ(1, 1, 0)
+DRAW_OBJ(1, 1, 1)
 
 typedef void (*draw_obj_t)(const obj_pos *at, bool affine);
 
-/* Normal ones, those with others behind, and the object window */
-static const draw_obj_t drawObj[3][2] = {
-	{ drawObj000, drawObj001 },
-	{ drawObj010, drawObj011 },
-	{ drawObj100, drawObj101 }
+static const draw_obj_t drawObj[2][2][2] = {
+	{ { drawObj000, drawObj001 }, { drawObj010, drawObj011 } },
+	{ { drawObj100, drawObj101 }, { drawObj110, drawObj111 } }
 };
+
+/* Horizontal mosaic applies to the line of objects, not to each of them: a pixel
+ * is seen until the next step, unless it or the one that is there does not have
+ * mosaic, or that one has a better priority. */
+static void mosaicObjects(obj_line *line, uint32_t step)
+{
+	const uint32_t blocks = line->blocks[0] | line->blocks[1] |
+		line->blocks[2] | line->blocks[3];
+	uint32_t held = 0;
+	uint32_t next = 0;
+	uint32_t x;
+
+	for(x = 0; x < 240; x++)
+	{
+		const uint32_t pixel = line->pixels[x];
+		if(x == next)
+		{
+			held = pixel;
+			next += step;
+		}
+		else if(((pixel | held) & OBJ_NO_MOSAIC) ||
+			(pixel & OBJ_PRIORITY) < (held & OBJ_PRIORITY))
+			held = pixel;
+		else
+			line->pixels[x] = held;
+	}
+
+	/* The priorities may have moved */
+	for(x = 0; x < 4; x++)
+		line->blocks[x] = blocks;
+}
 
 /* Draws the objects of a line, and the object window if it is enabled. budget is
  * the time left to draw objects in the line: only the window is limited by it. */
@@ -7659,8 +7709,11 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	uint32_t control;
 	uint32_t vcount;
 	uint32_t lowest = 0;     /* 1 + the lowest priority so far */
+	bool cleared = false;
+	bool mosaic = false;
 	bool windows;
 	int budget;
+	uint32_t mosaicX;
 	uint32_t mosaicY;
 	int i;
 	obj_pos obj;
@@ -7670,7 +7723,9 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	vcount = RENDERER_R_VCOUNT;
 	windows = RENDERER_R_DISPCNT_OBJ_Window_Display != 0;
 	budget = (control & 0x20) ? 954 : 1226;
-	mosaicY = ((RENDERER_MOSAIC >> 12) & 0xF) + 1;
+	/* Lines since the last vertical step */
+	mosaicY = vcount % (((RENDERER_MOSAIC >> 12) & 0xF) + 1);
+	mosaicX = ((RENDERER_MOSAIC >> 8) & 0xF) + 1;
 
 	memset(line->blocks, 0, sizeof(line->blocks));
 	line->semi = false;
@@ -7694,7 +7749,9 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		uint32_t row;
 		uint32_t field_width, field_height;
 		uint32_t bpp8;
+		uint32_t priority;
 		bool affine;
+		bool behind;
 		int cost;
 
 		/* twice without rotation disables the object */
@@ -7711,7 +7768,7 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		row = vcount - top;
 		if(top + field_height > 256)
 			row += 256;
-		if(row >= field_height || (mode == 2 && !windows))
+		if(row >= field_height)
 		{
 			budget -= 2;
 			continue;
@@ -7743,6 +7800,10 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 			continue;
 		}
 
+		/* The lines of a step show the first one of it, or of the object */
+		if((a0 & 0x1000) && mode != 2)
+			row = (row > mosaicY) ? row - mosaicY : 0;
+
 		bpp8 = (a0 >> 13) & 1;
 		obj.tile = (a2 & ((bpp8 && !(control & 0x40)) ? 0x3FE : 0x3FF)) * 32;
 		obj.pitch = (control & 0x40) ? obj.width * (bpp8 ? 8 : 4) : 1024;
@@ -7753,8 +7814,6 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 			const int middle = (int)(field_width >> 1);
 			int from_middle;
 
-			if((a0 & 0x1000) && mode != 2)
-				row -= row % mosaicY;
 			from_middle = (int)row - (int)(field_height >> 1);
 			obj.dx = (int16_t)matrix[3];
 			obj.dy = (int16_t)matrix[11];
@@ -7767,44 +7826,54 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		{
 			if(a1 & 0x2000)
 				row = obj.height - 1 - row;
-			if((a0 & 0x1000) && mode != 2)
-				row -= row % mosaicY;
 			obj.row = row;
 			obj.flip = (a1 & 0x1000) != 0;
 		}
 
-		if(mode == 2)
+		priority = (a2 >> 10) & 3;
+		obj.prio = (priority << 25) | (mode == 1 ? OBJ_SEMI : 0) |
+			((a0 & 0x1000) && mode != 2 ? 0 : OBJ_NO_MOSAIC);
+		obj.palette = &PAL_U16[bpp8 ? 256 : 256 + (a2 >> 12) * 16];
+		behind = lowest > priority + 1 || mosaicX > 1;
+
+		if(mode == 2 && windows)
 		{
 			/* Stops where the time ends */
 			const int most = affine ? (budget - 8) / 2 : budget + 2;
-			if(budget > 0 && most > 0)
-			{
-				if(obj.end > obj.start + most)
-					obj.end = obj.start + most;
-				drawObj[2][bpp8](&obj, affine);
-			}
 			if(cost > 240 - obj.start)
 				cost = 240 - obj.start;
+			if(budget <= 0 || most <= 0)
+				obj.end = obj.start;
+			else if(obj.end > obj.start + most)
+				obj.end = obj.start + most;
 		}
-		else
-		{
-			const uint32_t priority = (a2 >> 10) & 3;
 
-			if(!lowest)
+		if(obj.end > obj.start && (mode != 2 || windows || behind))
+		{
+			if(!cleared && (mode != 2 || behind))
+			{
 				memset(line->pixels, -1, sizeof(line->pixels));
-			line->blocks[priority] |= (2u << ((obj.end - 1) >> 3)) -
-				(1u << (obj.start >> 3));
+				cleared = true;
+			}
+			drawObj[mode == 2][behind][bpp8](&obj, affine);
+
+			if(mode != 2 || behind)
+				line->blocks[priority] |= (2u << ((obj.end - 1) >> 3)) -
+					(1u << (obj.start >> 3));
 			if(mode == 1)
 				line->semi = true;
-
-			obj.palette = &PAL_U16[bpp8 ? 256 : 256 + (a2 >> 12) * 16];
-			obj.prio = (priority << 25) | (mode == 1 ? 0x10000 : 0);
-			drawObj[lowest > priority + 1][bpp8](&obj, affine);
-			if(lowest < priority + 1)
-				lowest = priority + 1;
+			if(mode != 2)
+			{
+				mosaic = mosaic || (a0 & 0x1000) != 0;
+				if(lowest < priority + 1)
+					lowest = priority + 1;
+			}
 		}
 		budget -= affine ? 10 + cost * 2 : cost;
 	}
+
+	if(mosaic && mosaicX > 1)
+		mosaicObjects(line, mosaicX);
 }
 
 /*============================================================
@@ -8567,7 +8636,7 @@ static FORCE_INLINE void mixObjects(const int save, const int windows,
 			const uint32_t pixel = obj->pixels[x];
 			if((pixel >> 25) == priority)
 				mixPixel(save, windows, mix, x, (pixel & 0xFFFF) | bits |
-					((pixel & 0x10000) ? MIX_SEMI : 0), LayerMask_OBJ);
+					((pixel & OBJ_SEMI) ? MIX_SEMI : 0), LayerMask_OBJ);
 		}
 	}
 }
@@ -8618,35 +8687,27 @@ static void gfxDrawWindows(int renderer_idx, const uint8_t *obj_window,
 }
 
 /* Applies the effects, where windows allow them. Semi-transparent objects blend
- * with a 2nd target below them always, and they do nothing else. */
+ * with a 2nd target below them always, and without it they are like the rest. */
 static FORCE_INLINE void mixEffects(const int effect, const int windows,
-	mix_line *mix)
+	mix_line *mix, uint32_t blend_a, uint32_t blend_b, uint32_t brightness)
 {
-	const int blend_a = coeff[COLEV & 0x1F];
-	const int blend_b = coeff[(COLEV >> 8) & 0x1F];
-	const int brightness = coeff[COLY & 0x1F];
 	uint32_t x;
 
 	for(x = 0; x < 240; x++)
 	{
-		uint32_t color = mix->top[x];
+		const uint32_t color = mix->top[x];
+		const bool enabled = effect != SpecialEffect_None &&
+			(color & MIX_TARGET1) &&
+			(!windows || (mix->mask[x] & LayerMask_SFX));
 
-		if((color & MIX_SEMI) || (effect == SpecialEffect_Alpha_Blending &&
-			(color & MIX_TARGET1) &&
-			(!windows || (mix->mask[x] & LayerMask_SFX))))
-		{
-			if(mix->below[x] & MIX_TARGET2)
-			{
-				GFX_ALPHA_BLEND(color, mix->below[x], blend_a, blend_b);
-				mix->top[x] = color;
-			}
-		}
-		else if(effect >= SpecialEffect_Brightness_Increase &&
-			(color & MIX_TARGET1) &&
-			(!windows || (mix->mask[x] & LayerMask_SFX)))
-			mix->top[x] = (effect == SpecialEffect_Brightness_Increase) ?
-				gfxIncreaseBrightness(color, brightness) :
-				gfxDecreaseBrightness(color, brightness);
+		if(((color & MIX_SEMI) ||
+			(effect == SpecialEffect_Alpha_Blending && enabled)) &&
+			(mix->below[x] & MIX_TARGET2))
+			mix->top[x] = gfxAlphaBlend(color, mix->below[x], blend_a, blend_b);
+		else if(effect == SpecialEffect_Brightness_Increase && enabled)
+			mix->top[x] = gfxIncreaseBrightness(color, brightness);
+		else if(effect == SpecialEffect_Brightness_Decrease && enabled)
+			mix->top[x] = gfxDecreaseBrightness(color, brightness);
 	}
 }
 
@@ -8679,6 +8740,15 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
 	lineMix = GET_LINE_MIX;
+
+	/* Forced blank */
+	if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x80)
+	{
+		for(x = 0; x < 240; x++)
+			lineMix[x] = CONVERT_COLOR(0x7FFF);
+		return;
+	}
+
 	layers = (RENDERER_GRAPHICS_LAYERS >> 8) & mode_layers[mode];
 	affine = layers & mode_affine[mode];
 	effect = type ? RENDERER_R_BLDCNT_Color_Special_Effect : SpecialEffect_None;
@@ -8701,9 +8771,9 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	backdrop = PAL_U16[0] | bits[5];
 	for(x = 0; x < 240; x++)
 		mix.top[x] = backdrop;
-	/* The backdrop counts as what is below it too */
+	/* Nothing is below the backdrop */
 	if(effect == SpecialEffect_Alpha_Blending && (targets & (1 << 5)))
-		memcpy(mix.below, mix.top, sizeof(mix.below));
+		memset(mix.below, 0, sizeof(mix.below));
 
 	for(priority = 3; priority >= 0; priority--)
 	{
@@ -8740,19 +8810,27 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 
 	if(semi || targets)
 	{
+		const uint32_t blend_a = coeff[RENDERER_COLEV & 0x1F];
+		const uint32_t blend_b = coeff[(RENDERER_COLEV >> 8) & 0x1F];
+		const uint32_t brightness = coeff[RENDERER_COLY & 0x1F];
+
 		switch(effect)
 		{
 			case SpecialEffect_None:
-				mixEffects(SpecialEffect_None, 0, &mix);
+				mixEffects(SpecialEffect_None, 0, &mix,
+					blend_a, blend_b, brightness);
 				break;
 			case SpecialEffect_Alpha_Blending:
-				mixEffects(SpecialEffect_Alpha_Blending, windows, &mix);
+				mixEffects(SpecialEffect_Alpha_Blending, windows, &mix,
+					blend_a, blend_b, brightness);
 				break;
 			case SpecialEffect_Brightness_Increase:
-				mixEffects(SpecialEffect_Brightness_Increase, windows, &mix);
+				mixEffects(SpecialEffect_Brightness_Increase, windows, &mix,
+					blend_a, blend_b, brightness);
 				break;
 			case SpecialEffect_Brightness_Decrease:
-				mixEffects(SpecialEffect_Brightness_Decrease, windows, &mix);
+				mixEffects(SpecialEffect_Brightness_Decrease, windows, &mix,
+					blend_a, blend_b, brightness);
 				break;
 		}
 	}
@@ -8865,6 +8943,8 @@ static void postRender() {
 	renderer_ctx.renderfunc_type = renderfunc_type;
 	renderer_ctx.layers = graphics.layerEnable;
 	renderer_ctx.mosaic = MOSAIC;
+	renderer_ctx.colev = COLEV;
+	renderer_ctx.coly = COLY;
 	renderer_ctx.bldmod = BLDMOD;
 	renderer_ctx.vcount = io_registers[REG_VCOUNT];
 
@@ -8912,8 +8992,6 @@ static void postRender() {
 	renderer_ctx.io_registers[REG_WINOUT] = io_registers[REG_WINOUT];
 
 	renderer_ctx.io_registers[REG_BLDCNT] = io_registers[REG_BLDCNT];
-	renderer_ctx.io_registers[REG_BLDALPHA] = io_registers[REG_BLDALPHA];
-	renderer_ctx.io_registers[REG_BLDY] = io_registers[REG_BLDY];
 
 	renderer_ctx.io_registers[REG_TM0D] = io_registers[REG_TM0D];
 	renderer_ctx.io_registers[REG_TM1D] = io_registers[REG_TM1D];
