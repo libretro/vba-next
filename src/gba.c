@@ -708,8 +708,7 @@ do { \
 	} \
 	else if (bus.busPrefetch) \
 	{ \
-		int waitState = value; \
-		waitState = (1 & ~waitState) | (waitState & waitState); \
+		int waitState = value ? value : 1; \
 		bus.busPrefetchCount = ((bus.busPrefetchCount+1)<<waitState) - 1; \
 	} \
 } while (0)
@@ -3425,7 +3424,7 @@ static  void arm149(uint32_t opcode)
 	uint32_t temp = CPUReadByte(address);
 	CPUWriteByte(address, bus.reg[opcode&15].I & 0xFF);
 	bus.reg[(opcode>>12)&15].I = temp;
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
+	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	bus.busPrefetch = false;
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(BITS_32);
@@ -6048,7 +6047,7 @@ static  void thumb5A(uint32_t opcode)
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = CPUReadHalfWord(address);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
+	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
@@ -6179,7 +6178,7 @@ static  void thumb98(uint32_t opcode)
 	uint8_t regist = (opcode >> 8) & 7;
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[13].I + ((opcode&255)<<2);
-	bus.reg[regist].I = CPUReadMemoryQuick(address);
+	bus.reg[regist].I = CPUReadMemory(address);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
 	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);

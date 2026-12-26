@@ -100,6 +100,30 @@ static int check_flags(uint32_t opcode, bool arm, bool sub, bool carries)
    return 1;
 }
 
+/* Runs a Thumb instruction that loads from r1 + r2 or from SP */
+static int thumb_ticks(uint32_t pc, uint16_t opcode, uint32_t address)
+{
+   if (pc >> 24 == 8)
+      WRITE16LE(&rom[pc & 0xFFFFFF], opcode);
+   else
+      WRITE16LE(&internalRAM[pc & 0x7FFF], opcode);
+   bus.reg[1].I = address;
+   bus.reg[2].I = 0;
+   bus.reg[13].I = address;
+   start(pc, false);
+   run(1);
+   return cpuTotalTicks;
+}
+
+static int arm_ticks(uint32_t opcode)
+{
+   WRITE32LE(internalRAM, opcode);
+   bus.reg[1].I = 0x02000000;
+   start(CODE, true);
+   run(1);
+   return cpuTotalTicks;
+}
+
 int main(void)
 {
    /* ldr r1,[pc,#12] / bx r1 / nop / nop / nop / address */
@@ -172,6 +196,29 @@ int main(void)
          run(200);
       }
    result("jumps to where there is no memory", 1);
+
+   /* External RAM is 16 bits wide, with 2 wait states for each access */
+   result("time of LDRH and LDRB",
+         thumb_ticks(CODE, 0x5A88, 0x02000000) == 5 &&
+         thumb_ticks(CODE, 0x5C88, 0x02000000) == 5 &&
+         thumb_ticks(CODE, 0x5888, 0x02000000) == 8);
+   result("time of SWP and SWPB",
+         arm_ticks(0xE1010090) == 14 && arm_ticks(0xE1410090) == 8);
+
+   /* From ROM with prefetch: 2 wait states are 2 halfwords, and the
+    * instruction takes the first one. Without any they are 1. */
+   CPUWriteHalfWord(0x04000204, 0x4014);
+   ok = thumb_ticks(0x08000200, 0x5C88, 0x02000000) == 3 + 2 + 0;
+   ok = ok && bus.busPrefetchCount == 0;
+   ok = ok && thumb_ticks(0x08000200, 0x5C88, 0x03000000) == 3 + 0 + 0;
+   ok = ok && bus.busPrefetchCount == 0;
+   result("prefetch while data is loaded", ok);
+   CPUWriteHalfWord(0x04000204, 0);
+
+   /* Loads from SP are like all others */
+   WRITE32LE(&internalRAM[0x100], 0x44332211);
+   thumb_ticks(CODE, 0x9800, 0x03000101);
+   result("unaligned load from SP", bus.reg[0].I == 0x11443322);
 
    CPUCleanUp();
    if (failed)
