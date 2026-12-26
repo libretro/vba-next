@@ -29,18 +29,13 @@
 #define CLOCKTICKS_UPDATE_TYPE16P (codeTicksAccessSeq16(bus.armNextPC) << 1) + codeTicksAccess(bus.armNextPC, BITS_16) + 3
 #define CLOCKTICKS_UPDATE_TYPE32P (codeTicksAccessSeq32(bus.armNextPC) << 1) + codeTicksAccess(bus.armNextPC, BITS_32) + 3
 
-/* Indexes into the line array */
+/* The layers of the screen */
 #define Layer_BG0 0
 #define Layer_BG1 1
 #define Layer_BG2 2
 #define Layer_BG3 3
 #define Layer_OBJ 4
-#define Layer_WIN_OBJ 5 /* Used by VBA for OBJ opacity tests */
 
-#define LayerMask_BG0  (1 << Layer_BG0)
-#define LayerMask_BG1  (1 << Layer_BG1)
-#define LayerMask_BG2  (1 << Layer_BG2)
-#define LayerMask_BG3  (1 << Layer_BG3)
 #define LayerMask_OBJ  (1 << Layer_OBJ)
 /* Used in R_WIN_* to indicate whether color effects are enabled */
 #define LayerMask_SFX  (1 << 5)
@@ -64,13 +59,6 @@ void SetFrameskip(int code)
 }
 #endif
 
-typedef void (*renderfunc_t)(int renderer_idx);
-
-renderfunc_t GetRenderFunc(int renderer_idx, int mode, int type);
-
-/* (max/min helpers removed; their two call sites in gfxDrawRotScreen
- * inline the ternary directly to avoid colliding with MSVC's
- * <stdlib.h> max/min macros and to drop the unused helper symbols.) */
 
 uint8_t *rom = 0;
 uint8_t *bios = 0;
@@ -208,7 +196,6 @@ static void hardware_reset(void)
 	static int batched_publish_idx = 0;
 #endif
 	static uint32_t threaded_gfxinwin_ver[2] = {1, 1};
-	static volatile uint32_t threaded_background_ver = 0;
 	static volatile int threaded_renderer_ready = 0;
 
 	static void threaded_renderer_loop(void* p);
@@ -223,12 +210,15 @@ static void hardware_reset(void)
 		int renderfunc_type;
 		int vcount;
 
-		uint32_t background_ver;
 		uint32_t gfxinwin_ver[2];
 
 		uint16_t io_registers[0x200];
-		uint32_t line[6][240];
+		uint32_t line_obj[240];
+		uint32_t line_objwin[240];
 		int lineOBJpixleft[128];
+		int obj_left[4];
+		int obj_right[4];
+		bool obj_semi;
 		bool gfxInWin[2][240];
 
 #if defined(MSB_FIRST) || defined(PER_FRAME_BATCHED)
@@ -269,13 +259,8 @@ static void hardware_reset(void)
 	static void init_renderer_context(renderer_context *ctx) {
 		ctx->renderer_control = 0;
 		ctx->renderer_state = 0;
-		ctx->background_ver = 0;
 		ctx->gfxinwin_ver[0] = 0;
 		ctx->gfxinwin_ver[1] = 0;
-		memset(ctx->line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-		memset(ctx->line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-		memset(ctx->line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-		memset(ctx->line[Layer_BG3], -1, 240 * sizeof(uint32_t));
 	}
 
 	static renderer_context threaded_renderer_contexts[THREADED_RENDERER_COUNT];
@@ -308,21 +293,21 @@ static void hardware_reset(void)
 	#define RENDERER_PALETTE paletteRAM
 	#define RENDERER_OAM oam
 
-	#define RENDERER_LINE renderer_ctx.line
+	#define RENDERER_LINE_OBJ renderer_ctx.line_obj
+	#define RENDERER_LINE_OBJWIN renderer_ctx.line_objwin
 	#define RENDERER_IO_REGISTERS renderer_ctx.io_registers
 	#define RENDERER_MOSAIC renderer_ctx.mosaic
 	#define RENDERER_BLDMOD renderer_ctx.bldmod
 	#define RENDERER_GRAPHICS_LAYERS renderer_ctx.layers
 	#define RENDERER_LINE_OBJ_PIX_LEFT renderer_ctx.lineOBJpixleft
+	#define RENDERER_OBJ_LEFT renderer_ctx.obj_left
+	#define RENDERER_OBJ_RIGHT renderer_ctx.obj_right
+	#define RENDERER_OBJ_SEMI renderer_ctx.obj_semi
 	#define RENDERER_GFX_IN_WIN renderer_ctx.gfxInWin
 
 	#define RENDERER_R_VCOUNT renderer_ctx.vcount
 	#define RENDERER_R_DISPCNT_Video_Mode renderer_ctx.renderfunc_mode
 
-	#define RENDERER_R_DISPCNT_Screen_Display_BG0 (RENDERER_GRAPHICS_LAYERS & (1 <<  8))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG1 (RENDERER_GRAPHICS_LAYERS & (1 <<  9))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG2 (RENDERER_GRAPHICS_LAYERS & (1 << 10))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG3 (RENDERER_GRAPHICS_LAYERS & (1 << 11))
 	#define RENDERER_R_DISPCNT_Screen_Display_OBJ (RENDERER_GRAPHICS_LAYERS & (1 << 12))
 	#define RENDERER_R_DISPCNT_Window_0_Display   (RENDERER_GRAPHICS_LAYERS & (1 << 13))
 	#define RENDERER_R_DISPCNT_Window_1_Display   (RENDERER_GRAPHICS_LAYERS & (1 << 14))
@@ -330,13 +315,9 @@ static void hardware_reset(void)
 
 	#define RENDERER_R_WIN_Window0_X1 (RENDERER_IO_REGISTERS[REG_WIN0H] >> 8)
 	#define RENDERER_R_WIN_Window0_X2 (RENDERER_IO_REGISTERS[REG_WIN0H] & 0xFF)
-	#define RENDERER_R_WIN_Window0_Y1 (RENDERER_IO_REGISTERS[REG_WIN0V] >> 8)
-	#define RENDERER_R_WIN_Window0_Y2 (RENDERER_IO_REGISTERS[REG_WIN0V] & 0xFF)
 
 	#define RENDERER_R_WIN_Window1_X1 (RENDERER_IO_REGISTERS[REG_WIN1H] >> 8)
 	#define RENDERER_R_WIN_Window1_X2 (RENDERER_IO_REGISTERS[REG_WIN1H] & 0xFF)
-	#define RENDERER_R_WIN_Window1_Y1 (RENDERER_IO_REGISTERS[REG_WIN1V] >> 8)
-	#define RENDERER_R_WIN_Window1_Y2 (RENDERER_IO_REGISTERS[REG_WIN1V] & 0xFF)
 
 	#define RENDERER_R_WIN_Window0_Mask (RENDERER_IO_REGISTERS[REG_WININ] & 0xFF)
 	#define RENDERER_R_WIN_Window1_Mask (RENDERER_IO_REGISTERS[REG_WININ] >> 8)
@@ -365,21 +346,21 @@ static void hardware_reset(void)
 
 	#define RENDERER_PALETTE paletteRAM
 	#define RENDERER_IO_REGISTERS io_registers
-	#define RENDERER_LINE line
+	#define RENDERER_LINE_OBJ line_obj
+	#define RENDERER_LINE_OBJWIN line_objwin
 	#define RENDERER_OAM oam
 	#define RENDERER_MOSAIC MOSAIC
 	#define RENDERER_BLDMOD BLDMOD
 	#define RENDERER_GRAPHICS_LAYERS graphics.layerEnable
 	#define RENDERER_LINE_OBJ_PIX_LEFT lineOBJpixleft
+	#define RENDERER_OBJ_LEFT lineOBJleft
+	#define RENDERER_OBJ_RIGHT lineOBJright
+	#define RENDERER_OBJ_SEMI lineOBJsemi
 	#define RENDERER_GFX_IN_WIN gfxInWin
 
 	#define RENDERER_R_VCOUNT (RENDERER_IO_REGISTERS[REG_VCOUNT])
 	#define RENDERER_R_DISPCNT_Video_Mode (RENDERER_IO_REGISTERS[REG_DISPCNT] & 7)
 
-	#define RENDERER_R_DISPCNT_Screen_Display_BG0 (RENDERER_GRAPHICS_LAYERS & (1 <<  8))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG1 (RENDERER_GRAPHICS_LAYERS & (1 <<  9))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG2 (RENDERER_GRAPHICS_LAYERS & (1 << 10))
-	#define RENDERER_R_DISPCNT_Screen_Display_BG3 (RENDERER_GRAPHICS_LAYERS & (1 << 11))
 	#define RENDERER_R_DISPCNT_Screen_Display_OBJ (RENDERER_GRAPHICS_LAYERS & (1 << 12))
 	#define RENDERER_R_DISPCNT_Window_0_Display   (RENDERER_GRAPHICS_LAYERS & (1 << 13))
 	#define RENDERER_R_DISPCNT_Window_1_Display   (RENDERER_GRAPHICS_LAYERS & (1 << 14))
@@ -387,13 +368,9 @@ static void hardware_reset(void)
 
 	#define RENDERER_R_WIN_Window0_X1 (RENDERER_IO_REGISTERS[REG_WIN0H] >> 8)
 	#define RENDERER_R_WIN_Window0_X2 (RENDERER_IO_REGISTERS[REG_WIN0H] & 0xFF)
-	#define RENDERER_R_WIN_Window0_Y1 (RENDERER_IO_REGISTERS[REG_WIN0V] >> 8)
-	#define RENDERER_R_WIN_Window0_Y2 (RENDERER_IO_REGISTERS[REG_WIN0V] & 0xFF)
 
 	#define RENDERER_R_WIN_Window1_X1 (RENDERER_IO_REGISTERS[REG_WIN1H] >> 8)
 	#define RENDERER_R_WIN_Window1_X2 (RENDERER_IO_REGISTERS[REG_WIN1H] & 0xFF)
-	#define RENDERER_R_WIN_Window1_Y1 (RENDERER_IO_REGISTERS[REG_WIN1V] >> 8)
-	#define RENDERER_R_WIN_Window1_Y2 (RENDERER_IO_REGISTERS[REG_WIN1V] & 0xFF)
 
 	#define RENDERER_R_WIN_Window0_Mask (RENDERER_IO_REGISTERS[REG_WININ] & 0xFF)
 	#define RENDERER_R_WIN_Window1_Mask (RENDERER_IO_REGISTERS[REG_WININ] >> 8)
@@ -402,7 +379,6 @@ static void hardware_reset(void)
 
 #endif
 
-#define RENDERER_BACKDROP (PAL_U16[0] | 0x30000000)
 #define RENDERER_R_BLDCNT_Color_Special_Effect ((RENDERER_BLDMOD >> 6) & 3)
 #define RENDERER_R_BLDCNT_IsTarget1(target) ((target) & (RENDERER_BLDMOD     ))
 #define RENDERER_R_BLDCNT_IsTarget2(target) ((target) & (RENDERER_BLDMOD >> 8))
@@ -426,15 +402,6 @@ static void hardware_reset(void)
     cpuPrefetch[0] = CPUReadHalfWordQuick(bus.armNextPC);\
     cpuPrefetch[1] = CPUReadHalfWordQuick(bus.armNextPC+2);\
   }
-
-#define MOSAIC_LOOP(__layer__, __mosaicX__) { \
-	int m = 1; \
-	int i = 0; \
-	for (; i < 239; i++) { \
-		RENDERER_LINE[__layer__][i+1] = RENDERER_LINE[__layer__][i]; \
-		if (++m == __mosaicX__) { m = 1; i++; } \
-	} \
-}
 
 static INLINE uint32_t gfxIncreaseBrightness(uint32_t color, int coeff) {
 	color = (((color & 0xffff) << 16) | (color & 0xffff)) & 0x3E07C1F;
@@ -462,23 +429,6 @@ static const uint8_t AlphaClampLUT[64] =
 	int b = AlphaClampLUT[((((color >> 10) & 0x1F) * ca) >> 4) + ((((color2 >> 10) & 0x1F) * cb) >> 4)]; \
 	color = (color & 0xFFFF0000) | (b << 10) | (g << 5) | r;	\
 }
-
-#define brightness_switch()                                                                \
-	switch(RENDERER_R_BLDCNT_Color_Special_Effect) { \
-		case SpecialEffect_Brightness_Increase:                                            \
-			color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]); break;               \
-		case SpecialEffect_Brightness_Decrease:                                            \
-			color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]); break;               \
-	}
-
-#define alpha_blend_brightness_switch()                                                    \
-	if(RENDERER_R_BLDCNT_IsTarget2(top2)) { \
-		if(color < 0x80000000) {	\
-			GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]); \
-		} else if (RENDERER_R_BLDCNT_IsTarget1(top)) { \
-			brightness_switch();                                                           \
-		} \
-	}
 
 static int cpuNextEvent = 0;
 static bool holdState = false;
@@ -596,10 +546,6 @@ static uint16_t io_registers[0x200];
 /* (Bit 13-14), color special effects may be used, and BG0-3 and */
 /* OBJ are controlled by the window(s). */
 
-#define R_DISPCNT_Screen_Display_BG0 (graphics.layerEnable & (1 <<  8))
-#define R_DISPCNT_Screen_Display_BG1 (graphics.layerEnable & (1 <<  9))
-#define R_DISPCNT_Screen_Display_BG2 (graphics.layerEnable & (1 << 10))
-#define R_DISPCNT_Screen_Display_BG3 (graphics.layerEnable & (1 << 11))
 #define R_DISPCNT_Screen_Display_OBJ (graphics.layerEnable & (1 << 12))
 #define R_DISPCNT_Window_0_Display   (graphics.layerEnable & (1 << 13))
 #define R_DISPCNT_Window_1_Display   (graphics.layerEnable & (1 << 14))
@@ -646,26 +592,7 @@ static uint16_t io_registers[0x200];
 #define R_BLDCNT_IsTarget1(target) ((target) & (BLDMOD     ))
 #define R_BLDCNT_IsTarget2(target) ((target) & (BLDMOD >> 8))
 
-/* The first 5 entries coincide with LayerMask_*. */
-#define SpecialEffectTarget_BG0  (1 << Layer_BG0)
-#define SpecialEffectTarget_BG1  (1 << Layer_BG1)
-#define SpecialEffectTarget_BG2  (1 << Layer_BG2)
-#define SpecialEffectTarget_BG3  (1 << Layer_BG3)
-#define SpecialEffectTarget_OBJ  (1 << Layer_OBJ) /* Top-most OBJ */
-#define SpecialEffectTarget_BD   (1 << 5        ) /* Backdrop */
 
-
-/* Fast implementation of ternary operator. */
-/* Implemented as a function (as opposed to a macro) to avoid */
-/* evaluating the parameters more than once. */
-FORCE_INLINE uint32_t SELECT(bool condition, uint32_t ifTrue, uint32_t ifFalse)
-{
-	/* Will be 0 if condition==true or 0xFFFFFFFF */
-	/* if condition==false. */
-	uint32_t testmask = (uint32_t)condition - 1;
-
-	return (testmask & ifFalse) | (~testmask & ifTrue);
-}
 
 static uint16_t MOSAIC;
 
@@ -743,9 +670,17 @@ static memoryMap map[256];
 static int clockTicks;
 
 static int romSize = 0x2000000;
-static uint32_t line[6][240];
 static bool gfxInWin[2][240];
 static int lineOBJpixleft[128];
+#if !THREADED_RENDERER
+static uint32_t line_obj[240];
+static uint32_t line_objwin[240];
+/* The part of the line with objects of each priority, and whether any is
+ * semi-transparent */
+static int lineOBJleft[4];
+static int lineOBJright[4];
+static bool lineOBJsemi;
+#endif
 uint64_t joy = 0;
 
 static int gfxBG2Changed = 0;
@@ -6973,1087 +6908,603 @@ static int thumbExecute (void)
 	GBA GFX
 ============================================================ */
 
-static uint32_t map_widths [] = { 256, 512, 256, 512 };
-static uint32_t map_heights[] = { 256, 256, 512, 512 };
+/* A line is drawn by painting its layers over each other, from the back to the
+ * front: by priority, then from background 3 to 0, and objects after the
+ * backgrounds of the same priority. Transparent pixels are not painted, so only
+ * layers that are there take time.
+ *
+ * Each pixel is a color with the bits below. For color effects the pixel that a
+ * layer covers is kept as well, in "below". */
+#define MIX_TARGET1  0x10000  /* The layer is a 1st target of the effect */
+#define MIX_TARGET2  0x20000  /* The layer is a 2nd target */
+#define MIX_SEMI     0x40000  /* It is of a semi-transparent object */
 
-#ifdef TILED_RENDERING
-#ifdef _MSC_VER
-union u8h
+typedef struct
 {
-   __pragma( pack(push, 1));
-   struct
-   {
-#ifdef MSB_FIRST
-      /* 4*/	unsigned char hi:4;
-      /* 0*/	unsigned char lo:4;
-#else
-      /* 0*/	unsigned char lo:4;
-      /* 4*/	unsigned char hi:4;
-#endif
-   }
-   __pragma(pack(pop));
-   uint8_t val;
-};
-#else
-union u8h
-{
-   struct
-   {
-#ifdef MSB_FIRST
-      /* 4*/	unsigned char hi:4;
-      /* 0*/	unsigned char lo:4;
-#else
-      /* 0*/	unsigned char lo:4;
-      /* 4*/	unsigned char hi:4;
-#endif
-   } __attribute__ ((packed));
-   uint8_t val;
-};
-#endif
-typedef union u8h u8h;
+	uint32_t top[240];
+	uint32_t below[240];
+	uint8_t mask[240];       /* What windows enable for each pixel */
+} mix_line;
 
-union TileEntry
+/* These functions are inlined where some arguments are constants, for a version
+ * of each kind: whether the pixel below has to be kept, and whether there are
+ * windows. bit is the one for the layer in window masks. */
+static FORCE_INLINE void mixPixel(const int save, const int windows,
+	mix_line *mix, uint32_t x, uint32_t pixel, uint32_t bit)
 {
-   struct
-   {
-#ifdef MSB_FIRST
-      /*14*/	unsigned palette:4;
-      /*13*/	unsigned vFlip:1;
-      /*12*/	unsigned hFlip:1;
-      /* 0*/	unsigned tileNum:10;
-#else
-      /* 0*/	unsigned tileNum:10;
-      /*12*/	unsigned hFlip:1;
-      /*13*/	unsigned vFlip:1;
-      /*14*/	unsigned palette:4;
-#endif
-   };
-   uint16_t val;
-};
-typedef union TileEntry TileEntry;
-
-struct TileLine
-{
-   uint32_t pixels[8];
-};
-typedef struct TileLine TileLine;
-
-typedef TileLine (*TileReader) (const uint16_t *, const int, const uint8_t *, uint16_t *, const uint32_t);
-
-static INLINE void gfxDrawPixel(uint32_t *dest, const uint8_t color, const uint16_t *palette, const uint32_t prio)
-{
-   *dest = color ? (palette[color] | prio): 0x80000000;
+	if(windows && !(mix->mask[x] & bit))
+		return;
+	if(save)
+		mix->below[x] = mix->top[x];
+	mix->top[x] = pixel;
 }
 
-static INLINE TileLine gfxReadTile(const uint16_t *screenSource, const int yyy, const uint8_t *charBase, uint16_t *palette, const uint32_t prio)
+/* The place of a line in the map of a text background */
+typedef struct
 {
-   int tileY;
-   /* Zero-init suppresses a false-positive uninitialized warning: every
-    * field is written by the gfxDrawPixel calls below before any read,
-    * but the compiler can't see that through the pointer-to-field. */
-   TileLine tileLine = {{0}};
-   TileEntry tile;
-   const uint8_t *tileBase;
-   tile.val = READ16LE(screenSource);
+	const uint16_t *map;     /* The row of the map */
+	const uint8_t *tiles;
+	uint32_t column;         /* The first tile, of columns + 1 */
+	uint32_t columns;
+	uint32_t row;            /* The line within the tiles */
+} text_pos;
 
-   tileY = yyy & 7;
-   if (tile.vFlip) tileY = 7 - tileY;
-
-   tileBase = &charBase[tile.tileNum * 64 + tileY * 8];
-
-   if (!tile.hFlip)
-   {
-      gfxDrawPixel(&tileLine.pixels[0], tileBase[0], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[1], tileBase[1], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[2], tileBase[2], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[3], tileBase[3], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[4], tileBase[4], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[5], tileBase[5], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[6], tileBase[6], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[7], tileBase[7], palette, prio);
-   }
-   else
-   {
-      gfxDrawPixel(&tileLine.pixels[0], tileBase[7], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[1], tileBase[6], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[2], tileBase[5], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[3], tileBase[4], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[4], tileBase[3], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[5], tileBase[2], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[6], tileBase[1], palette, prio);
-      gfxDrawPixel(&tileLine.pixels[7], tileBase[0], palette, prio);
-   }
-
-   return tileLine;
+static FORCE_INLINE uint32_t textTile(const text_pos *pos, uint32_t column)
+{
+	const uint16_t *entry = &pos->map[(column & 31) + ((column & 32) << 5)];
+	return READ16LE(entry);
 }
 
-static INLINE TileLine gfxReadTilePal(const uint16_t *screenSource, const int yyy, const uint8_t *charBase, uint16_t *palette, const uint32_t prio)
+/* Pixels of a whole row are written out one by one: not all compilers unroll
+ * the loop that it would be. */
+#define TEXT_PIXEL4(n, shift) \
+	if((pixels >> (shift)) & 0xF) \
+		mixPixel(save, windows, mix, x + (n), \
+			colors[(pixels >> (shift)) & 0xF] | bits, bit)
+#define TEXT_PIXEL8(n, shift) \
+	if((pixels >> (shift)) & 0xFF) \
+		mixPixel(save, windows, mix, x + (n), \
+			palette[(pixels >> (shift)) & 0xFF] | bits, bit)
+
+static FORCE_INLINE void drawTextLine(const int save, const int windows,
+	const int bpp8, mix_line *mix, const text_pos *pos, int x,
+	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
-   int tileY;
-   /* Zero-init suppresses a false-positive uninitialized warning; see
-    * the matching note in gfxReadTile above. */
-   TileLine tileLine = {{0}};
-   TileEntry tile;
-   const u8h *tileBase;
-   tile.val = READ16LE(screenSource);
+	uint32_t column = pos->column;
 
-   tileY = yyy & 7;
-   if (tile.vFlip) tileY = 7 - tileY;
-   palette += tile.palette * 16;
-
-   tileBase = (u8h*) &charBase[tile.tileNum * 32 + tileY * 4];
-
-   if (!tile.hFlip)
-   {
-      gfxDrawPixel(&tileLine.pixels[0], tileBase[0].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[1], tileBase[0].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[2], tileBase[1].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[3], tileBase[1].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[4], tileBase[2].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[5], tileBase[2].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[6], tileBase[3].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[7], tileBase[3].hi, palette, prio);
-   }
-   else
-   {
-      gfxDrawPixel(&tileLine.pixels[0], tileBase[3].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[1], tileBase[3].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[2], tileBase[2].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[3], tileBase[2].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[4], tileBase[1].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[5], tileBase[1].lo, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[6], tileBase[0].hi, palette, prio);
-      gfxDrawPixel(&tileLine.pixels[7], tileBase[0].lo, palette, prio);
-   }
-
-   return tileLine;
-}
-
-static INLINE void gfxDrawTile(TileLine tileLine, uint32_t* _line)
-{
-#if HAVE_NEON
-   neon_memcpy(_line, tileLine.pixels, sizeof(tileLine.pixels));
-#else
-   memcpy(_line, tileLine.pixels, sizeof(tileLine.pixels));
-#endif
-}
-
-static INLINE void gfxDrawTileClipped(TileLine tileLine, uint32_t* _line, const int start, int w)
-{
-#if HAVE_NEON
-   neon_memcpy(_line, tileLine.pixels + start, w * sizeof(uint32_t));
-#else
-   memcpy(_line, tileLine.pixels + start, w * sizeof(uint32_t));
-#endif
-}
-
-static void gfxDrawTextScreenImpl(TileReader readTile, int layer, int renderer_idx, uint16_t control, uint16_t hofs, uint16_t vofs)
-{
-	uint16_t * palette;
-	uint8_t * charBase;
-	uint16_t * screenBase;
-	uint32_t prio;
-	int sizeX;
-	int sizeY;
-	int maskX;
-	int maskY;
-	bool mosaicOn;
-	int xxx;
-	int yyy;
-	int mosaicX;
-	int mosaicY;
-	int yshift;
-	uint16_t * screenSource;
-	int x;
-	int firstTileX;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-   palette = PAL_U16;
-   charBase = &vram[((control >> 2) & 0x03) * 0x4000];
-   screenBase = (uint16_t *)&vram[((control >> 8) & 0x1f) * 0x800];
-   prio = ((control & 3)<<25) + 0x1000000;
-   sizeX = 256;
-   sizeY = 256;
-   switch ((control >> 14) & 3)
-   {
-      case 0:
-         break;
-      case 1:
-         sizeX = 512;
-         break;
-      case 2:
-         sizeY = 512;
-         break;
-      case 3:
-         sizeX = 512;
-         sizeY = 512;
-         break;
-   }
-
-   maskX = sizeX-1;
-   maskY = sizeY-1;
-
-   mosaicOn = (control & 0x40) ? true : false;
-
-   xxx = hofs & maskX;
-   yyy = (vofs + RENDERER_R_VCOUNT) & maskY;
-   mosaicX = (RENDERER_MOSAIC & 0x000F)+1;
-   mosaicY = ((RENDERER_MOSAIC & 0x00F0)>>4)+1;
-
-   if (mosaicOn)
-   {
-      if ((RENDERER_R_VCOUNT % mosaicY) != 0)
-      {
-         mosaicY = RENDERER_R_VCOUNT - (RENDERER_R_VCOUNT % mosaicY);
-         yyy = (vofs + mosaicY) & maskY;
-      }
-   }
-
-   if (yyy > 255 && sizeY > 256)
-   {
-      yyy &= 255;
-      screenBase += 0x400;
-      if (sizeX > 256)
-         screenBase += 0x400;
-   }
-
-   yshift = ((yyy>>3)<<5);
-
-   screenSource = screenBase + 0x400 * (xxx>>8) + ((xxx & 255)>>3) + yshift;
-   x = 0;
-   firstTileX = xxx & 7;
-
-   /* First tile, if clipped */
-   if (firstTileX)
-   {
-      gfxDrawTileClipped(readTile(screenSource, yyy, charBase, palette, prio), &RENDERER_LINE[layer][x], firstTileX, 8 - firstTileX);
-      screenSource++;
-      x += 8 - firstTileX;
-      xxx += 8 - firstTileX;
-
-      if (xxx == 256 && sizeX > 256)
-      {
-         screenSource = screenBase + 0x400 + yshift;
-      }
-      else if (xxx >= sizeX)
-      {
-         xxx = 0;
-         screenSource = screenBase + yshift;
-      }
-   }
-
-   /* Middle tiles, full */
-   while (x < 240 - firstTileX)
-   {
-      gfxDrawTile(readTile(screenSource, yyy, charBase, palette, prio), &RENDERER_LINE[layer][x]);
-      screenSource++;
-      xxx += 8;
-      x += 8;
-
-      if (xxx == 256 && sizeX > 256)
-         screenSource = screenBase + 0x400 + yshift;
-      else if (xxx >= sizeX)
-      {
-         xxx = 0;
-         screenSource = screenBase + yshift;
-      }
-   }
-
-   /* Last tile, if clipped */
-   if (firstTileX)
-      gfxDrawTileClipped(readTile(screenSource, yyy, charBase, palette, prio), &RENDERER_LINE[layer][x], 0, firstTileX);
-
-   if (mosaicOn)
-   {
-      if (mosaicX > 1)
-      {
-		 MOSAIC_LOOP(layer, mosaicX);
-      }
-   }
-}
-
-static void gfxDrawTextScreen(int layer, int renderer_idx, uint16_t control, uint16_t hofs, uint16_t vofs)
-{
-   if (control & 0x80) /* 1 pal / 256 col */
-      gfxDrawTextScreenImpl(gfxReadTile, layer, renderer_idx, control, hofs, vofs);
-   else /* 16 pal / 16 col */
-      gfxDrawTextScreenImpl(gfxReadTilePal, layer, renderer_idx, control, hofs, vofs);
-}
-#else
-
-static INLINE void gfxDrawTextScreen(int layer, int renderer_idx, uint16_t control, uint16_t hofs, uint16_t vofs)
-{
-  uint16_t *palette;
-  uint8_t *charBase = &vram[((control >> 2) & 0x03) * 0x4000];
-  uint16_t *screenBase = (uint16_t *)&vram[((control >> 8) & 0x1f) * 0x800];
-  uint32_t prio = ((control & 3)<<25) + 0x1000000;
-  int sizeX = 256;
-  int sizeY = 256;
-  int maskX;
-  int maskY;
-  bool mosaicOn;
-  int xxx;
-  int yyy;
-  int mosaicX;
-  int mosaicY;
-  int yshift;
-  int x;
-  uint16_t *screenSource;
-  INIT_RENDERER_CONTEXT(renderer_idx);
-  palette = PAL_U16;
-  switch((control >> 14) & 3) {
-  case 0:
-    break;
-  case 1:
-    sizeX = 512;
-    break;
-  case 2:
-    sizeY = 512;
-    break;
-  case 3:
-    sizeX = 512;
-    sizeY = 512;
-    break;
-  }
-
-  maskX = sizeX-1;
-  maskY = sizeY-1;
-
-  mosaicOn = (control & 0x40) ? true : false;
-
-  xxx = hofs & maskX;
-  yyy = (vofs + RENDERER_R_VCOUNT) & maskY;
-  mosaicX = (RENDERER_MOSAIC & 0x000F)+1;
-  mosaicY = ((RENDERER_MOSAIC & 0x00F0)>>4)+1;
-
-  if(mosaicOn) {
-    if((RENDERER_R_VCOUNT % mosaicY) != 0) {
-      mosaicY = RENDERER_R_VCOUNT - (RENDERER_R_VCOUNT % mosaicY);
-      yyy = (vofs + mosaicY) & maskY;
-    }
-  }
-
-  if(yyy > 255 && sizeY > 256) {
-    yyy &= 255;
-    screenBase += 0x400;
-    if(sizeX > 256)
-      screenBase += 0x400;
-  }
-
-  yshift = ((yyy>>3)<<5);
-  if((control) & 0x80) {
-    screenSource = screenBase + 0x400 * (xxx>>8) + ((xxx & 255)>>3) + yshift;
-    for(x = 0; x < 240; x++) {
-      uint16_t data = READ16LE(screenSource);
-      int tile = data & 0x3FF;
-      int tileX = (xxx & 7);
-      int tileY = yyy & 7;
-      uint8_t color;
-
-      if(tileX == 7)
-        screenSource++;
-
-      if(data & 0x0400)
-        tileX = 7 - tileX;
-      if(data & 0x0800)
-        tileY = 7 - tileY;
-
-      color = charBase[tile * 64 + tileY * 8 + tileX];
-
-      RENDERER_LINE[layer][x] = color ? (palette[color] | prio): 0x80000000;
-
-      xxx++;
-      if(xxx == 256) {
-        if(sizeX > 256)
-          screenSource = screenBase + 0x400 + yshift;
-        else {
-          screenSource = screenBase + yshift;
-          xxx = 0;
-        }
-      } else if(xxx >= sizeX) {
-        xxx = 0;
-        screenSource = screenBase + yshift;
-      }
-    }
-  } else {
-    screenSource = screenBase + 0x400*(xxx>>8)+((xxx&255)>>3) +
-      yshift;
-    for(x = 0; x < 240; x++) {
-      uint16_t data = READ16LE(screenSource);
-      int tile = data & 0x3FF;
-      int tileX = (xxx & 7);
-      int tileY = yyy & 7;
-      uint8_t color;
-      int pal;
-
-      if(tileX == 7)
-        screenSource++;
-
-      if(data & 0x0400)
-        tileX = 7 - tileX;
-      if(data & 0x0800)
-        tileY = 7 - tileY;
-
-      color = charBase[(tile<<5) + (tileY<<2) + (tileX>>1)];
-
-      if(tileX & 1) {
-        color = (color >> 4);
-      } else {
-        color &= 0x0F;
-      }
-
-      pal = (data>>8) & 0xF0;
-      RENDERER_LINE[layer][x] = color ? (palette[pal + color]|prio): 0x80000000;
-
-      xxx++;
-      if(xxx == 256) {
-        if(sizeX > 256)
-          screenSource = screenBase + 0x400 + yshift;
-        else {
-          screenSource = screenBase + yshift;
-          xxx = 0;
-        }
-      } else if(xxx >= sizeX) {
-        xxx = 0;
-        screenSource = screenBase + yshift;
-      }
-    }
-  }
-  if(mosaicOn) {
-    if(mosaicX > 1) {
-      MOSAIC_LOOP(layer, mosaicX);
-    }
-  }
-}
-#endif
-
-static uint32_t map_sizes_rot[] = { 128, 256, 512, 1024 };
-
-#if THREADED_RENDERER
-static INLINE void fetchDrawRotScreen(uint16_t control, uint16_t x_l, uint16_t x_h, uint16_t y_l, uint16_t y_h, uint16_t pa, uint16_t pb, uint16_t pc, uint16_t pd, int *p_currentX, int *p_currentY, int changed)
-{
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	/* Only dmx/dmy (per-line increments) are consumed here; dx/dy are per-pixel
-	 * and live in the renderer thread. Single-cast sign-extension compiles to
-	 * one extsh on PPC / sxth on ARM. */
-	int dmx = (int)(int16_t)pb;
-	int dmy = (int)(int16_t)pd;
-	(void)pa; (void)pc; (void)control;
-
-	if(io_registers[REG_VCOUNT] == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
+	for(; x < 240; x += 8, column = (column + 1) & pos->columns)
 	{
-		currentX = (x_l) | ((x_h & 0x07FF)<<16);
-		if(x_h & 0x0800)
-			currentX |= 0xF8000000;
-	}
+		const uint32_t tile = textTile(pos, column);
+		const uint32_t row = (tile & 0x800) ? 7 - pos->row : pos->row;
+		uint32_t start = 0, end = 8, i, part;
 
-	if(changed & 2)
-	{
-		currentY = (y_l) | ((y_h & 0x07FF)<<16);
-		if(y_h & 0x0800)
-			currentY |= 0xF8000000;
-	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
-}
+		if(x < 0)
+			start = 0 - x;
+		if(x > 232)
+			end = 240 - x;
 
-static INLINE void fetchDrawRotScreen16Bit( int *p_currentX,  int *p_currentY, int changed)
-{
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	int dmx = (int)(int16_t)io_registers[REG_BG2PB];
-	int dmy = (int)(int16_t)io_registers[REG_BG2PD];
-
-	if(io_registers[REG_VCOUNT] == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
-	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
-	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
-}
-
-static INLINE void fetchDrawRotScreen256(int *p_currentX, int *p_currentY, int changed)
-{
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	int dmx = (int)(int16_t)io_registers[REG_BG2PB];
-	int dmy = (int)(int16_t)io_registers[REG_BG2PD];
-
-	if(io_registers[REG_VCOUNT] == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
-	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
-	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
-}
-
-static INLINE void fetchDrawRotScreen16Bit160(int *p_currentX, int *p_currentY, int changed)
-{
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	int dmx = (int)(int16_t)io_registers[REG_BG2PB];
-	int dmy = (int)(int16_t)io_registers[REG_BG2PD];
-
-	if(io_registers[REG_VCOUNT] == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
-	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
-	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
-}
-#endif
-
-static INLINE void gfxDrawRotScreen(int layer, int renderer_idx, uint16_t control, uint16_t x_l, uint16_t x_h, uint16_t y_l, uint16_t y_h,
-uint16_t pa,  uint16_t pb, uint16_t pc,  uint16_t pd, int *p_currentX, int *p_currentY, int changed)
-{
-	uint16_t * palette;
-	uint8_t * charBase;
-	uint8_t * screenBase;
-	int prio;
-	uint32_t map_size;
-	uint32_t sizeX;
-	uint32_t sizeY;
-	int maskX;
-	int maskY;
-	int yshift;
-	int dx;
-	int dmx;
-	int dy;
-	int dmy;
-	int realX;
-	int realY;
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	palette = PAL_U16;
-	charBase = &vram[((control >> 2) & 0x03) << 14];
-	screenBase = (uint8_t *)&vram[((control >> 8) & 0x1f) << 11];
-	prio = ((control & 3) << 25) + 0x1000000;
-
-	map_size = (control >> 14) & 3;
-	sizeX = map_sizes_rot[map_size];
-	sizeY = map_sizes_rot[map_size];
-
-	maskX = sizeX-1;
-	maskY = sizeY-1;
-
-	yshift = ((control >> 14) & 3)+4;
-
-	dx = (int)(int16_t)pa;
-	dmx = (int)(int16_t)pb;
-	dy = (int)(int16_t)pc;
-	dmy = (int)(int16_t)pd;
-
-	if(RENDERER_R_VCOUNT == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
-	{
-		currentX = (x_l) | ((x_h & 0x07FF)<<16);
-		if(x_h & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (y_l) | ((y_h & 0x07FF)<<16);
-		if(y_h & 0x0800)
-			currentY |= 0xF8000000;
-	}
-
-	realX = currentX;
-	realY = currentY;
-
-	if(control & 0x40)
-	{
-		int mosaicY = ((RENDERER_MOSAIC & 0xF0)>>4) + 1;
-		int y = (RENDERER_R_VCOUNT % mosaicY);
-		realX -= y*dmx;
-		realY -= y*dmy;
-	}
-
-	memset(RENDERER_LINE[layer], -1, 240 * sizeof(uint32_t));
-	if(control & 0x2000) /* Wraparound */
-	{
-		if(dx > 0 && dy == 0) /* Common subcase: no rotation or flipping */
+		if(bpp8)
 		{
-			unsigned yyy = (realY >> 8) & maskY;
-			unsigned yyyshift = (yyy>>3)<<yshift;
-			unsigned tileY = yyy & 7;
-			unsigned tileYshift = (tileY<<3);
-
+			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 64 + row * 8];
+			for(part = 0; part < 8; part += 4)
 			{
-				uint32_t x;
-				for(x = 0; x < 240u; ++x)
-			{
-				unsigned xxx = (realX >> 8) & maskX;
-
-				unsigned tile = screenBase[(xxx>>3) | yyyshift];
-
-				unsigned tileX = (xxx & 7);
-
-				uint8_t color = charBase[(tile<<6) | tileYshift | tileX];
-
-				if(color) RENDERER_LINE[layer][x] = (palette[color]|prio);
-
-				realX += dx;
-			}
-			}
-		}
-		else
-			{
-				uint32_t x;
-				for(x = 0; x < 240u; ++x)
-			{
-				unsigned xxx = (realX >> 8) & maskX;
-				unsigned yyy = (realY >> 8) & maskY;
-
-				unsigned tile = screenBase[(xxx>>3) | ((yyy>>3)<<yshift)];
-
-				unsigned tileX = (xxx & 7);
-				unsigned tileY = yyy & 7;
-
-				uint8_t color = charBase[(tile<<6) | (tileY<<3) | tileX];
-
-				if(color) RENDERER_LINE[layer][x] = (palette[color]|prio);
-
-				realX += dx;
-				realY += dy;
-			}
-			}
-	}
-	else /* Culling */
-	{
-		if(dx > 0 && dy == 0) /* Common subcase: no rotation or flipping */
-		{
-			unsigned yyyshift;
-			unsigned tileY;
-			unsigned tileYshift;
-			int32_t x0;
-			int32_t x1;
-			unsigned yyy = (realY >> 8);
-			if (yyy >= sizeY)
-				goto skipLine;
-			yyyshift = (yyy>>3)<<yshift;
-			tileY = yyy & 7;
-			tileYshift = (tileY<<3);
-
-			{
-				int32_t a = (int32_t)(             + (-realX + dx - 1)) / dx;
-				int32_t b = (int32_t)((sizeX << 8) + (-realX + dx - 1)) / dx;
-				x0 = a >   0 ? a :   0;
-				x1 = b < 240 ? b : 240;
-			}
-
-			realX += dx * x0;
-
-			{
-				int32_t x;
-				for(x = x0; x < x1; ++x)
-			{
-				unsigned xxx = (realX >> 8);
-
-				unsigned tile = screenBase[(xxx>>3) | yyyshift];
-
-				unsigned tileX = (xxx & 7);
-
-				uint8_t color = charBase[(tile<<6) | tileYshift | tileX];
-
-				if(color) RENDERER_LINE[layer][x] = (palette[color]|prio);
-
-				realX += dx;
-			}
-			}
-		}
-		else
-			{
-				uint32_t x;
-				for(x = 0; x < 240u; ++x)
-			{
-				unsigned xxx = (realX >> 8);
-				unsigned yyy = (realY >> 8);
-
-				if(xxx < sizeX && yyy < sizeY)
+				uint32_t pixels = READ32LE(&data[(tile & 0x400) ? 4 - part : part]);
+				if(!pixels)
+					continue;
+				if(start == 0 && end == 8)
 				{
-					unsigned tile = screenBase[(xxx>>3) | ((yyy>>3)<<yshift)];
-
-					unsigned tileX = (xxx & 7);
-					unsigned tileY = yyy & 7;
-
-					uint8_t color = charBase[(tile<<6) | (tileY<<3) | tileX];
-
-					if(color) RENDERER_LINE[layer][x] = (palette[color]|prio);
+					if(tile & 0x400)
+					{
+						TEXT_PIXEL8(part + 0, 24); TEXT_PIXEL8(part + 1, 16);
+						TEXT_PIXEL8(part + 2,  8); TEXT_PIXEL8(part + 3,  0);
+					}
+					else
+					{
+						TEXT_PIXEL8(part + 0,  0); TEXT_PIXEL8(part + 1,  8);
+						TEXT_PIXEL8(part + 2, 16); TEXT_PIXEL8(part + 3, 24);
+					}
+					continue;
 				}
-
-				realX += dx;
-				realY += dy;
+				for(i = 0; i < 4; i++)
+				{
+					const uint32_t color =
+						(pixels >> ((tile & 0x400) ? 24 - i * 8 : i * 8)) & 0xFF;
+					if(color && part + i >= start && part + i < end)
+						mixPixel(save, windows, mix, x + part + i,
+							palette[color] | bits, bit);
+				}
 			}
+		}
+		else
+		{
+			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 32 + row * 4];
+			const uint16_t *colors = &palette[(tile >> 12) * 16];
+			uint32_t pixels = READ32LE(data);
+			if(!pixels)
+				continue;
+			if(start == 0 && end == 8)
+			{
+				if(tile & 0x400)
+				{
+					TEXT_PIXEL4(0, 28); TEXT_PIXEL4(1, 24);
+					TEXT_PIXEL4(2, 20); TEXT_PIXEL4(3, 16);
+					TEXT_PIXEL4(4, 12); TEXT_PIXEL4(5,  8);
+					TEXT_PIXEL4(6,  4); TEXT_PIXEL4(7,  0);
+				}
+				else
+				{
+					TEXT_PIXEL4(0,  0); TEXT_PIXEL4(1,  4);
+					TEXT_PIXEL4(2,  8); TEXT_PIXEL4(3, 12);
+					TEXT_PIXEL4(4, 16); TEXT_PIXEL4(5, 20);
+					TEXT_PIXEL4(6, 24); TEXT_PIXEL4(7, 28);
+				}
 			}
+			else
+			{
+				for(i = start; i < end; i++)
+				{
+					const uint32_t color =
+						(pixels >> ((tile & 0x400) ? 28 - i * 4 : i * 4)) & 0xF;
+					if(color)
+						mixPixel(save, windows, mix, x + i, colors[color] | bits, bit);
+				}
+			}
+		}
 	}
-	skipLine:
+}
+
+/* With horizontal mosaic: the first pixel of each step is seen in all of it. */
+static FORCE_INLINE void drawTextMosaic(const int save, const int windows,
+	mix_line *mix, const text_pos *pos, uint32_t xofs, uint32_t mosaicX,
+	bool bpp8, const uint16_t *palette, uint32_t bits, uint32_t bit)
+{
+	uint32_t x = 0;
+
+	while(x < 240)
+	{
+		const uint32_t end = (x + mosaicX < 240) ? x + mosaicX : 240;
+		const uint32_t at = xofs + x;
+		const uint32_t tile = textTile(pos, (pos->column + (at >> 3)) & pos->columns);
+		const uint32_t row = (tile & 0x800) ? 7 - pos->row : pos->row;
+		const uint32_t col = (tile & 0x400) ? 7 - (at & 7) : at & 7;
+		uint32_t color;
+
+		if(bpp8)
+			color = pos->tiles[(tile & 0x3FF) * 64 + row * 8 + col];
+		else
+		{
+			color = pos->tiles[(tile & 0x3FF) * 32 + row * 4 + (col >> 1)];
+			color = (col & 1) ? color >> 4 : color & 0xF;
+			if(color)
+				color += (tile >> 12) * 16;
+		}
+
+		if(color)
+			for(; x < end; x++)
+				mixPixel(save, windows, mix, x, palette[color] | bits, bit);
+		x = end;
+	}
+}
+
+#define DRAW_TEXT(save, windows) \
+static void drawText##save##windows(mix_line *mix, const text_pos *pos, \
+	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette, \
+	uint32_t bits, uint32_t bit) \
+{ \
+	if(mosaicX > 1) \
+		drawTextMosaic(save, windows, mix, pos, xofs, mosaicX, bpp8, \
+			palette, bits, bit); \
+	else if(bpp8) \
+		drawTextLine(save, windows, 1, mix, pos, 0 - (int)xofs, \
+			palette, bits, bit); \
+	else \
+		drawTextLine(save, windows, 0, mix, pos, 0 - (int)xofs, \
+			palette, bits, bit); \
+}
+
+DRAW_TEXT(0, 0)
+DRAW_TEXT(0, 1)
+DRAW_TEXT(1, 0)
+DRAW_TEXT(1, 1)
+
+typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
+	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
+	uint32_t bits, uint32_t bit);
+
+static const draw_text_t drawText[2][2] = {
+	{ drawText00, drawText01 },
+	{ drawText10, drawText11 }
+};
+
+static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
+	bool save, bool windows, uint32_t bits)
+{
+	uint32_t control;
+	uint32_t hofs;
+	uint32_t line_y;
+	uint32_t mosaicX = 1;
+	text_pos pos;
+	INIT_RENDERER_CONTEXT(renderer_idx);
+
+	control = RENDERER_IO_REGISTERS[REG_BG0CNT + layer];
+	hofs = RENDERER_IO_REGISTERS[REG_BG0HOFS + layer * 2];
+	line_y = RENDERER_R_VCOUNT;
 
 	if(control & 0x40)
 	{
-		int mosaicX = (RENDERER_MOSAIC & 0xF) + 1;
-		if(mosaicX > 1)
+		mosaicX = (RENDERER_MOSAIC & 0xF) + 1;
+		line_y -= line_y % (((RENDERER_MOSAIC >> 4) & 0xF) + 1);
+	}
+	line_y += RENDERER_IO_REGISTERS[REG_BG0VOFS + layer * 2];
+
+	/* The map has one or two blocks of 32x32 tiles in each direction */
+	pos.map = (const uint16_t *)&vram[((control >> 8) & 0x1F) * 0x800];
+	pos.map += ((line_y >> 3) & 31) * 32;
+	if((control & 0x8000) && (line_y & 0x100))
+		pos.map += (control & 0x4000) ? 0x800 : 0x400;
+	pos.tiles = &vram[((control >> 2) & 0x03) * 0x4000];
+	pos.columns = (control & 0x4000) ? 63 : 31;
+	pos.column = (hofs >> 3) & pos.columns;
+	pos.row = line_y & 7;
+
+	drawText[save][windows](mix, &pos, hofs & 7, mosaicX,
+		(control & 0x80) != 0, PAL_U16, bits, 1 << layer);
+}
+
+
+/* What an affine background shows: a map of tiles, or a bitmap */
+#define AFFINE_TILES    0
+#define AFFINE_BITMAP8  1
+#define AFFINE_BITMAP16 2
+
+typedef struct
+{
+	const uint8_t *map;
+	const uint8_t *data;     /* The tiles, or the bitmap */
+	uint32_t shift;          /* Tiles in a row of the map, as a power of 2 */
+	uint32_t width;
+	uint32_t height;
+	bool wrap;               /* Only of tiles: the sizes are powers of 2 */
+	int x;                   /* Where the line starts, in 1/256 of a pixel */
+	int y;
+	int dx;
+	int dy;
+} affine_pos;
+
+/* Fetches a pixel. Returns false if it is transparent. */
+static FORCE_INLINE bool affinePixel(const int kind, const affine_pos *pos,
+	const uint16_t *palette, uint32_t x, uint32_t y, uint32_t *color)
+{
+	uint32_t index;
+
+	if(kind == AFFINE_BITMAP16)
+	{
+		const uint16_t *data = (const uint16_t *)pos->data;
+		*color = READ16LE(&data[y * pos->width + x]);
+		return true;
+	}
+
+	if(kind == AFFINE_BITMAP8)
+		index = pos->data[y * pos->width + x];
+	else
+		index = pos->data[pos->map[((y >> 3) << pos->shift) + (x >> 3)] * 64 +
+			(y & 7) * 8 + (x & 7)];
+	if(!index)
+		return false;
+	*color = palette[index];
+	return true;
+}
+
+/* Neither rotated nor scaled: a row is read in order */
+static FORCE_INLINE void drawAffineRow(const int save, const int windows,
+	const int kind, mix_line *mix, const affine_pos *pos,
+	const uint16_t *palette, uint32_t bits, uint32_t bit)
+{
+	const uint32_t mask = pos->width - 1;
+	const uint32_t y = (uint32_t)(pos->y >> 8);
+	int left = pos->x >> 8;
+	int x = 0;
+	int end = 240;
+
+	if(!pos->wrap)
+	{
+		if(left < 0)
+			x = -left;
+		if(end > (int)pos->width - left)
+			end = (int)pos->width - left;
+	}
+
+	if(kind == AFFINE_TILES)
+	{
+		const uint32_t row_y = y & (pos->height - 1);
+		const uint8_t *map = &pos->map[(row_y >> 3) << pos->shift];
+		const uint8_t *tiles = &pos->data[(row_y & 7) * 8];
+
+		while(x < end)
 		{
-			MOSAIC_LOOP(layer, mosaicX);
+			const uint32_t column = (uint32_t)(left + x) & mask;
+			const uint8_t *data = &tiles[map[column >> 3] * 64];
+			int i = column & 7;
+
+			if(i == 0 && x + 8 <= end)
+			{
+				uint32_t pixels = READ32LE(&data[0]);
+				if(pixels)
+				{
+					TEXT_PIXEL8(0,  0); TEXT_PIXEL8(1,  8);
+					TEXT_PIXEL8(2, 16); TEXT_PIXEL8(3, 24);
+				}
+				pixels = READ32LE(&data[4]);
+				if(pixels)
+				{
+					TEXT_PIXEL8(4,  0); TEXT_PIXEL8(5,  8);
+					TEXT_PIXEL8(6, 16); TEXT_PIXEL8(7, 24);
+				}
+				x += 8;
+				continue;
+			}
+			for(; i < 8 && x < end; i++, x++)
+				if(data[i])
+					mixPixel(save, windows, mix, x, palette[data[i]] | bits, bit);
 		}
 	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
+	else
+	{
+		uint32_t color;
+		for(; x < end; x++)
+			if(affinePixel(kind, pos, palette, left + x, y, &color))
+				mixPixel(save, windows, mix, x, color | bits, bit);
+	}
 }
 
-static INLINE void gfxDrawRotScreen16Bit(int renderer_idx, int *p_currentX,  int *p_currentY, int changed)
+static FORCE_INLINE void drawAffineLine(const int save, const int windows,
+	const int kind, mix_line *mix, const affine_pos *pos, uint32_t mosaicX,
+	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
-	uint16_t * screenBase;
-	int prio;
-	uint32_t sizeX;
-	uint32_t sizeY;
-	int startX;
-	int startY;
-	int dx;
-	int dmx;
-	int dy;
-	int dmy;
-	int realX;
-	int realY;
-	unsigned xxx;
-	unsigned yyy;
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	INIT_RENDERER_CONTEXT(renderer_idx);
+	const uint32_t width = pos->width;
+	const uint32_t height = pos->height;
+	const int dx = pos->dx;
+	const int dy = pos->dy;
+	int at_x = pos->x;
+	int at_y = pos->y;
+	uint32_t color;
+	int x = 0;
 
-	screenBase = (uint16_t *)&vram[0];
-	prio = ((RENDERER_IO_REGISTERS[REG_BG2CNT] & 3) << 25) + 0x1000000;
+	if(dy == 0 && !pos->wrap && (uint32_t)(at_y >> 8) >= height)
+		return;
 
-	sizeX = 240;
-	sizeY = 160;
-
-	startX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-	if(BG2X_H & 0x0800)
-		startX |= 0xF8000000;
-	startY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-	if(BG2Y_H & 0x0800)
-		startY |= 0xF8000000;
-
-	dx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PA];
-	dmx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PB];
-	dy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PC];
-	dmy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PD];
-
-	if(RENDERER_R_VCOUNT == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
+	if(mosaicX > 1)
 	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
-	}
-
-	realX = currentX;
-	realY = currentY;
-
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40) {
-		int mosaicY = ((RENDERER_MOSAIC & 0xF0)>>4) + 1;
-		int y = (RENDERER_R_VCOUNT % mosaicY);
-		realX -= y*dmx;
-		realY -= y*dmy;
-	}
-
-	xxx = (realX >> 8);
-	yyy = (realY >> 8);
-
-	memset(RENDERER_LINE[Layer_BG2], -1, 240 * sizeof(uint32_t));
-	{
-		uint32_t x;
-		for(x = 0; x < 240u; ++x)
-	{
-		if(xxx < sizeX && yyy < sizeY)
-			RENDERER_LINE[Layer_BG2][x] = (READ16LE(&screenBase[yyy * sizeX + xxx]) | prio);
-
-		realX += dx;
-		realY += dy;
-
-		xxx = (realX >> 8);
-		yyy = (realY >> 8);
-	}
-	}
-
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40) {
-		int mosaicX = (MOSAIC & 0xF) + 1;
-		if(mosaicX > 1) {
-			MOSAIC_LOOP(Layer_BG2, mosaicX);
-		}
-	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
-}
-
-static INLINE void gfxDrawRotScreen256(int renderer_idx, int *p_currentX, int *p_currentY, int changed)
-{
-	uint16_t * palette;
-	uint8_t * screenBase;
-	int prio;
-	uint32_t sizeX;
-	uint32_t sizeY;
-	int startX;
-	int startY;
-	int dx;
-	int dmx;
-	int dy;
-	int dmy;
-	int realX;
-	int realY;
-	int xxx;
-	int yyy;
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	palette = PAL_U16;
-	screenBase = (RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x0010) ? &vram[0xA000] : &vram[0x0000];
-	prio = ((RENDERER_IO_REGISTERS[REG_BG2CNT] & 3) << 25) + 0x1000000;
-	sizeX = 240;
-	sizeY = 160;
-
-	startX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-	if(BG2X_H & 0x0800)
-		startX |= 0xF8000000;
-	startY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-	if(BG2Y_H & 0x0800)
-		startY |= 0xF8000000;
-
-	dx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PA];
-	dmx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PB];
-	dy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PC];
-	dmy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PD];
-
-	if(RENDERER_R_VCOUNT == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
-	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
-	}
-
-	if(changed & 2)
-	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
-	}
-
-	realX = currentX;
-	realY = currentY;
-
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40) {
-		int mosaicY = ((RENDERER_MOSAIC & 0xF0)>>4) + 1;
-		int y = RENDERER_R_VCOUNT - (RENDERER_R_VCOUNT % mosaicY);
-		realX = startX + y*dmx;
-		realY = startY + y*dmy;
-	}
-
-	xxx = (realX >> 8);
-	yyy = (realY >> 8);
-
-	memset(RENDERER_LINE[Layer_BG2], -1, 240 * sizeof(uint32_t));
-	{
-		uint32_t x;
-		for(x = 0; x < 240; ++x)
-	{
-		if((unsigned)(xxx) < sizeX && (unsigned)(yyy) < sizeY) {
-			uint8_t color = screenBase[yyy * 240 + xxx];
-			if (color) RENDERER_LINE[Layer_BG2][x] = (palette[color] | prio);
-		}
-		realX += dx;
-		realY += dy;
-
-		xxx = (realX >> 8);
-		yyy = (realY >> 8);
-	}
-	}
-
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40)
-	{
-		int mosaicX = (RENDERER_MOSAIC & 0xF) + 1;
-		if(mosaicX > 1)
+		/* The first pixel of each step is seen in all of it */
+		while(x < 240)
 		{
-			MOSAIC_LOOP(Layer_BG2, mosaicX);
+			const int end = (x + (int)mosaicX < 240) ? x + (int)mosaicX : 240;
+			uint32_t px = (uint32_t)(at_x >> 8);
+			uint32_t py = (uint32_t)(at_y >> 8);
+			if(pos->wrap)
+			{
+				px &= width - 1;
+				py &= height - 1;
+			}
+			if(px < width && py < height &&
+				affinePixel(kind, pos, palette, px, py, &color))
+				for(; x < end; x++)
+					mixPixel(save, windows, mix, x, color | bits, bit);
+			x = end;
+			at_x += dx * (int)mosaicX;
+			at_y += dy * (int)mosaicX;
 		}
 	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
+	else if(dy == 0 && dx == 0x100)
+		drawAffineRow(save, windows, kind, mix, pos, palette, bits, bit);
+	else if(kind == AFFINE_TILES && pos->wrap)
+	{
+		for(; x < 240; x++)
+		{
+			if(affinePixel(kind, pos, palette, (uint32_t)(at_x >> 8) & (width - 1),
+				(uint32_t)(at_y >> 8) & (height - 1), &color))
+				mixPixel(save, windows, mix, x, color | bits, bit);
+			at_x += dx;
+			at_y += dy;
+		}
+	}
+	else if(dy == 0 && dx > 0)
+	{
+		/* Only scaled: the part of the line within it is known */
+		int end = ((int)(width << 8) - at_x + dx - 1) / dx;
+		if(end > 240)
+			end = 240;
+		if(at_x < 0)
+		{
+			x = (dx - 1 - at_x) / dx;
+			at_x += dx * x;
+		}
+		for(; x < end; x++)
+		{
+			if(affinePixel(kind, pos, palette, (uint32_t)(at_x >> 8),
+				(uint32_t)(at_y >> 8), &color))
+				mixPixel(save, windows, mix, x, color | bits, bit);
+			at_x += dx;
+		}
+	}
+	else
+	{
+		for(; x < 240; x++)
+		{
+			const uint32_t px = (uint32_t)(at_x >> 8);
+			const uint32_t py = (uint32_t)(at_y >> 8);
+			if(px < width && py < height &&
+				affinePixel(kind, pos, palette, px, py, &color))
+				mixPixel(save, windows, mix, x, color | bits, bit);
+			at_x += dx;
+			at_y += dy;
+		}
+	}
 }
 
-static INLINE void gfxDrawRotScreen16Bit160(int renderer_idx, int *p_currentX, int *p_currentY, int changed)
+/* pos is copied, for the compiler to know that drawing does not change it */
+#define DRAW_AFFINE(kind, save, windows) \
+static void drawAffine##kind##save##windows(mix_line *mix, \
+	const affine_pos *at, uint32_t mosaicX, const uint16_t *palette, \
+	uint32_t bits, uint32_t bit) \
+{ \
+	const affine_pos pos = *at; \
+	drawAffineLine(save, windows, kind, mix, &pos, mosaicX, palette, bits, bit); \
+}
+
+DRAW_AFFINE(0, 0, 0)
+DRAW_AFFINE(0, 0, 1)
+DRAW_AFFINE(0, 1, 0)
+DRAW_AFFINE(0, 1, 1)
+DRAW_AFFINE(1, 0, 0)
+DRAW_AFFINE(1, 0, 1)
+DRAW_AFFINE(1, 1, 0)
+DRAW_AFFINE(1, 1, 1)
+DRAW_AFFINE(2, 0, 0)
+DRAW_AFFINE(2, 0, 1)
+DRAW_AFFINE(2, 1, 0)
+DRAW_AFFINE(2, 1, 1)
+
+typedef void (*draw_affine_t)(mix_line *mix, const affine_pos *at,
+	uint32_t mosaicX, const uint16_t *palette, uint32_t bits, uint32_t bit);
+
+static const draw_affine_t drawAffine[3][2][2] = {
+	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 } },
+	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 } },
+	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 } }
+};
+
+/* A reference point register: 20.8 bits, signed */
+static INLINE int affineStart(uint32_t low, uint32_t high)
 {
-	uint16_t * screenBase;
-	int prio;
-	uint32_t sizeX;
-	uint32_t sizeY;
-	int startX;
-	int startY;
-	int dx;
-	int dmx;
-	int dy;
-	int dmy;
-	int realX;
-	int realY;
-	int xxx;
-	int yyy;
-	int mosaicX;
-	int currentX = *p_currentX;
-	int currentY = *p_currentY;
+	const uint32_t start = low | ((high & 0x07FF) << 16);
+	return (int)((high & 0x0800) ? (start | 0xF8000000) : start);
+}
+
+/* Moves the reference point of an affine background to the next line, or to
+ * where it was set: bit 0 of changed is for x, and bit 1 for y. */
+static INLINE void affineNextLine(int *x, int *y, int start_x, int start_y,
+	const uint16_t *matrix, int changed)
+{
+	*x = (changed & 1) ? start_x : *x + (int16_t)matrix[1];
+	*y = (changed & 2) ? start_y : *y + (int16_t)matrix[3];
+}
+
+static void gfxDrawAffineScreen(int layer, int renderer_idx, int mode,
+	mix_line *mix, bool save, bool windows, uint32_t bits)
+{
+	const uint16_t *matrix;
+	uint32_t control;
+	uint32_t mosaicX = 1;
+	int kind = AFFINE_TILES;
+	int start_x, start_y;
+	affine_pos pos;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	screenBase = (RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x0010) ? (uint16_t *)&vram[0xa000] :
-		(uint16_t *)&vram[0];
-	prio = ((RENDERER_IO_REGISTERS[REG_BG2CNT] & 3) << 25) + 0x1000000;
-	sizeX = 160;
-	sizeY = 128;
+	control = RENDERER_IO_REGISTERS[REG_BG0CNT + layer];
 
-	startX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-	if(BG2X_H & 0x0800)
-		startX |= 0xF8000000;
-	startY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-	if(BG2Y_H & 0x0800)
-		startY |= 0xF8000000;
-
-	dx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PA];
-	dmx = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PB];
-	dy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PC];
-	dmy = (int)(int16_t)RENDERER_IO_REGISTERS[REG_BG2PD];
-
-	if(RENDERER_R_VCOUNT == 0)
-		changed = 3;
-
-	currentX += dmx;
-	currentY += dmy;
-
-	if(changed & 1)
+	if(layer == Layer_BG3)
 	{
-		currentX = (BG2X_L) | ((BG2X_H & 0x07FF)<<16);
-		if(BG2X_H & 0x0800)
-			currentX |= 0xF8000000;
+		matrix = &RENDERER_IO_REGISTERS[REG_BG3PA];
+		start_x = affineStart(RENDERER_BG3X_L, RENDERER_BG3X_H);
+		start_y = affineStart(RENDERER_BG3Y_L, RENDERER_BG3Y_H);
+		affineNextLine(&RENDERER_BG3X, &RENDERER_BG3Y, start_x, start_y, matrix,
+			RENDERER_R_VCOUNT ? RENDERER_BG3C : 3);
+		pos.x = RENDERER_BG3X;
+		pos.y = RENDERER_BG3Y;
 	}
-
-	if(changed & 2)
+	else
 	{
-		currentY = (BG2Y_L) | ((BG2Y_H & 0x07FF)<<16);
-		if(BG2Y_H & 0x0800)
-			currentY |= 0xF8000000;
+		matrix = &RENDERER_IO_REGISTERS[REG_BG2PA];
+		start_x = affineStart(RENDERER_BG2X_L, RENDERER_BG2X_H);
+		start_y = affineStart(RENDERER_BG2Y_L, RENDERER_BG2Y_H);
+		affineNextLine(&RENDERER_BG2X, &RENDERER_BG2Y, start_x, start_y, matrix,
+			RENDERER_R_VCOUNT ? RENDERER_BG2C : 3);
+		pos.x = RENDERER_BG2X;
+		pos.y = RENDERER_BG2Y;
 	}
+	pos.dx = (int16_t)matrix[0];
+	pos.dy = (int16_t)matrix[2];
 
-	realX = currentX;
-	realY = currentY;
-
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40) {
-		int mosaicY = ((RENDERER_MOSAIC & 0xF0)>>4) + 1;
-		int y = RENDERER_R_VCOUNT - (RENDERER_R_VCOUNT % mosaicY);
-		realX = startX + y*dmx;
-		realY = startY + y*dmy;
-	}
-
-	xxx = (realX >> 8);
-	yyy = (realY >> 8);
-
-	memset(RENDERER_LINE[Layer_BG2], -1, 240 * sizeof(uint32_t));
+	if(control & 0x40)
 	{
-		uint32_t x;
-		for(x = 0; x < 240u; ++x)
+		int skipped = RENDERER_R_VCOUNT % (((RENDERER_MOSAIC >> 4) & 0xF) + 1);
+		mosaicX = (RENDERER_MOSAIC & 0xF) + 1;
+		if(mode >= 4)
+		{
+			pos.x = start_x + ((int)RENDERER_R_VCOUNT - skipped) * (int16_t)matrix[1];
+			pos.y = start_y + ((int)RENDERER_R_VCOUNT - skipped) * (int16_t)matrix[3];
+		}
+		else
+		{
+			pos.x -= skipped * (int16_t)matrix[1];
+			pos.y -= skipped * (int16_t)matrix[3];
+		}
+	}
+
+	pos.map = NULL;
+	pos.data = vram;
+	pos.shift = 0;
+	pos.wrap = false;
+	if(mode <= 2)
 	{
-		if((unsigned)(xxx) < sizeX && (unsigned)(yyy) < sizeY)
-			RENDERER_LINE[Layer_BG2][x] = (READ16LE(&screenBase[yyy * sizeX + xxx]) | prio);
-
-		realX += dx;
-		realY += dy;
-
-		xxx = (realX >> 8);
-		yyy = (realY >> 8);
+		pos.map = &vram[((control >> 8) & 0x1F) * 0x800];
+		pos.data = &vram[((control >> 2) & 0x03) * 0x4000];
+		pos.shift = ((control >> 14) & 3) + 4;
+		pos.width = 8 << pos.shift;
+		pos.height = pos.width;
+		pos.wrap = (control & 0x2000) != 0;
 	}
-	}
-
-
-	mosaicX = (RENDERER_MOSAIC & 0xF) + 1;
-	if(RENDERER_IO_REGISTERS[REG_BG2CNT] & 0x40 && (mosaicX > 1))
+	else
 	{
-		MOSAIC_LOOP(Layer_BG2, mosaicX);
+		kind = (mode == 4) ? AFFINE_BITMAP8 : AFFINE_BITMAP16;
+		pos.width = (mode == 5) ? 160 : 240;
+		pos.height = (mode == 5) ? 128 : 160;
+		if(mode != 3 && (RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x0010))
+			pos.data = &vram[0xA000];
 	}
-	*p_currentX = currentX;
-	*p_currentY = currentY;
+
+	drawAffine[kind][save != 0][windows != 0](mix, &pos, mosaicX, PAL_U16, bits,
+		1 << layer);
+}
+
+/* Starts the line of objects, without any */
+static void gfxClearSprites(int renderer_idx)
+{
+	int i;
+	INIT_RENDERER_CONTEXT(renderer_idx);
+
+	memset(RENDERER_LINE_OBJ, -1, 240 * sizeof(uint32_t));
+	for(i = 0; i < 4; i++)
+	{
+		RENDERER_OBJ_LEFT[i] = 240;
+		RENDERER_OBJ_RIGHT[i] = 0;
+	}
+	RENDERER_OBJ_SEMI = false;
+}
+
+/* Notes where an object is, which can go around from 511 to 0. */
+static void gfxNoteSprite(int renderer_idx, uint32_t a0, uint32_t a2, int sx, int width)
+{
+	const int priority = (a2 >> 10) & 3;
+	int left = sx;
+	int right = sx + width;
+	INIT_RENDERER_CONTEXT(renderer_idx);
+
+	if(right > 512)
+	{
+		if(sx >= 240)
+			right -= 512;
+		left = 0;
+	}
+	if(right > 240)
+		right = 240;
+	if(left < RENDERER_OBJ_LEFT[priority])
+		RENDERER_OBJ_LEFT[priority] = left;
+	if(right > RENDERER_OBJ_RIGHT[priority])
+		RENDERER_OBJ_RIGHT[priority] = right;
+	if((a0 & 0x0c00) == 0x0400)
+		RENDERER_OBJ_SEMI = true;
 }
 
 /* lineOBJpix is used to keep track of the drawn OBJs
@@ -8232,6 +7683,7 @@ static void gfxDrawSprites (int renderer_idx)
 					c = (a2 & 0x3FF);
 					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
 						continue;
+					gfxNoteSprite(renderer_idx, a0, a2, sx, fieldX);
 
 					if(a0 & 0x2000)
 					{
@@ -8256,17 +7708,17 @@ static void gfxDrawSprites (int renderer_idx)
 								uint32_t color = vram[0x10000 + ((((c + (yyy>>3) * inc)<<5)
 								+ ((yyy & 7)<<3) + ((xxx >> 3)<<6) + (xxx & 7))&0x7FFF)];
 
-								if ((color==0) && (((prio >> 25)&3) < ((RENDERER_LINE[Layer_OBJ][sx]>>25)&3)))
+								if ((color==0) && (((prio >> 25)&3) < ((RENDERER_LINE_OBJ[sx]>>25)&3)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = (RENDERER_LINE[Layer_OBJ][sx] & 0xF9FFFFFF) | prio;
+									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
-								else if((color) && (prio < (RENDERER_LINE[Layer_OBJ][sx]&0xFF000000)))
+								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = spritePalette[color] | prio;
+									RENDERER_LINE_OBJ[sx] = spritePalette[color] | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
 
 								if ((a0 & 0x1000) && ((m+1) == mosaicX))
@@ -8307,17 +7759,17 @@ static void gfxDrawSprites (int renderer_idx)
 									color &= 0x0F;
 
 								if ((color==0) && (((prio >> 25)&3) <
-											((RENDERER_LINE[Layer_OBJ][sx]>>25)&3)))
+											((RENDERER_LINE_OBJ[sx]>>25)&3)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = (RENDERER_LINE[Layer_OBJ][sx] & 0xF9FFFFFF) | prio;
+									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
-								else if((color) && (prio < (RENDERER_LINE[Layer_OBJ][sx]&0xFF000000)))
+								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = spritePalette[palette+color] | prio;
+									RENDERER_LINE_OBJ[sx] = spritePalette[palette+color] | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
 							}
 							if((a0 & 0x1000) && m)
@@ -8361,6 +7813,7 @@ static void gfxDrawSprites (int renderer_idx)
 					c = (a2 & 0x3FF);
 					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
 						continue;
+					gfxNoteSprite(renderer_idx, a0, a2, sx, sizeX);
 
 					inc = 32;
 					xxx = 0;
@@ -8396,17 +7849,17 @@ static void gfxDrawSprites (int renderer_idx)
 							{
 								uint8_t color = vram[address];
 								if ((color==0) && (((prio >> 25)&3) <
-											((RENDERER_LINE[Layer_OBJ][sx]>>25)&3)))
+											((RENDERER_LINE_OBJ[sx]>>25)&3)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = (RENDERER_LINE[Layer_OBJ][sx] & 0xF9FFFFFF) | prio;
+									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
-								else if((color) && (prio < (RENDERER_LINE[Layer_OBJ][sx]&0xFF000000)))
+								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
 								{
-									RENDERER_LINE[Layer_OBJ][sx] = spritePalette[color] | prio;
+									RENDERER_LINE_OBJ[sx] = spritePalette[color] | prio;
 									if((a0 & 0x1000) && m)
-										RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 								}
 
 								if ((a0 & 0x1000) && ((m+1) == mosaicX))
@@ -8472,17 +7925,17 @@ static void gfxDrawSprites (int renderer_idx)
 										color &= 0x0F;
 
 									if ((color==0) && (((prio >> 25)&3) <
-												((RENDERER_LINE[Layer_OBJ][sx]>>25)&3)))
+												((RENDERER_LINE_OBJ[sx]>>25)&3)))
 									{
-										RENDERER_LINE[Layer_OBJ][sx] = (RENDERER_LINE[Layer_OBJ][sx] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
 										if((a0 & 0x1000) && m)
-											RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 									}
-									else if((color) && (prio < (RENDERER_LINE[Layer_OBJ][sx]&0xFF000000)))
+									else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
 									{
-										RENDERER_LINE[Layer_OBJ][sx] = spritePalette[palette + color] | prio;
+										RENDERER_LINE_OBJ[sx] = spritePalette[palette + color] | prio;
 										if((a0 & 0x1000) && m)
-											RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 									}
 								}
 
@@ -8520,17 +7973,17 @@ static void gfxDrawSprites (int renderer_idx)
 										color &= 0x0F;
 
 									if ((color==0) && (((prio >> 25)&3) <
-												((RENDERER_LINE[Layer_OBJ][sx]>>25)&3)))
+												((RENDERER_LINE_OBJ[sx]>>25)&3)))
 									{
-										RENDERER_LINE[Layer_OBJ][sx] = (RENDERER_LINE[Layer_OBJ][sx] & 0xF9FFFFFF) | prio;
+										RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
 										if((a0 & 0x1000) && m)
-											RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 									}
-									else if((color) && (prio < (RENDERER_LINE[Layer_OBJ][sx]&0xFF000000)))
+									else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
 									{
-										RENDERER_LINE[Layer_OBJ][sx] = spritePalette[palette + color] | prio;
+										RENDERER_LINE_OBJ[sx] = spritePalette[palette + color] | prio;
 										if((a0 & 0x1000) && m)
-											RENDERER_LINE[Layer_OBJ][sx]=(RENDERER_LINE[Layer_OBJ][sx-1] & 0xF9FFFFFF) | prio;
+											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
 
 									}
 								}
@@ -8728,7 +8181,7 @@ static void gfxDrawOBJWin (int renderer_idx)
 							}
 
 							if(color)
-								RENDERER_LINE[Layer_WIN_OBJ][sx] = 1;
+								RENDERER_LINE_OBJWIN[sx] = 1;
 						}
 						sx = (sx+1)&511;
 						realX += dx;
@@ -8790,7 +8243,7 @@ static void gfxDrawOBJWin (int renderer_idx)
 							{
 								uint8_t color = vram[address];
 								if(color)
-									RENDERER_LINE[Layer_WIN_OBJ][sx] = 1;
+									RENDERER_LINE_OBJWIN[sx] = 1;
 							}
 
 							sx = (sx+1) & 511;
@@ -8850,7 +8303,7 @@ static void gfxDrawOBJWin (int renderer_idx)
 										color &= 0x0F;
 
 									if(color)
-										RENDERER_LINE[Layer_WIN_OBJ][sx] = 1;
+										RENDERER_LINE_OBJWIN[sx] = 1;
 								}
 								sx = (sx+1) & 511;
 								xxx--;
@@ -8884,7 +8337,7 @@ static void gfxDrawOBJWin (int renderer_idx)
 										color &= 0x0F;
 
 									if(color)
-										RENDERER_LINE[Layer_WIN_OBJ][sx] = 1;
+										RENDERER_LINE_OBJWIN[sx] = 1;
 								}
 								sx = (sx+1) & 511;
 								xxx++;
@@ -9447,12 +8900,6 @@ static bool CPUSetupBuffers(void)
 	eepromInit();
 
 	/*CPUUpdateRenderBuffers(true); */
-#if !THREADED_RENDERER
-	memset(line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG3], -1, 240 * sizeof(uint32_t));
-#endif
 
 	return true;
 }
@@ -9656,2038 +9103,216 @@ void ThreadedRendererStop(void)
 	#define GET_LINE_MIX (pix + PIX_BUFFER_SCREEN_WIDTH * R_VCOUNT)
 #endif
 
-static void mode0RenderLine (int renderer_idx)
+/* Paints the pixels of the line of objects that have a priority */
+static FORCE_INLINE void mixObjects(const int save, const int windows,
+	mix_line *mix, const uint32_t *pixels, uint32_t priority, int x, int end,
+	uint32_t bits)
 {
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0) {
-		gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1) {
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawTextScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_IO_REGISTERS[REG_BG2HOFS], RENDERER_IO_REGISTERS[REG_BG2VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3) {
-		gfxDrawTextScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_IO_REGISTERS[REG_BG3HOFS], RENDERER_IO_REGISTERS[REG_BG3VOFS]);
-	}
-
+	for(; x < end; x++)
 	{
-		int x;
-		for(x = 0; x < 240; x++)
-	{
-		uint32_t color = backdrop;
-		uint8_t top    = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG0][x] < color)
-      {
-         color = RENDERER_LINE[Layer_BG0][x];
-         top   = SpecialEffectTarget_BG0;
-      }
-
-		if((uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) 
-            < (uint8_t)(color >> 24))
-      {
-         color = RENDERER_LINE[Layer_BG1][x];
-         top   = SpecialEffectTarget_BG1;
-      }
-
-		if((uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) 
-            < (uint8_t)(color >> 24))
-      {
-         color = RENDERER_LINE[Layer_BG2][x];
-         top   = SpecialEffectTarget_BG2;
-      }
-
-		if((uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) 
-            < (uint8_t)(color >> 24))
-      {
-         color = RENDERER_LINE[Layer_BG3][x];
-         top   = SpecialEffectTarget_BG3;
-      }
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) 
-            < (uint8_t)(color >> 24))
-      {
-         color = RENDERER_LINE[Layer_OBJ][x];
-         top = SpecialEffectTarget_OBJ;
-
-         if(color & 0x00010000)
-         {
-            /* semi-transparent OBJ */
-            uint32_t back = backdrop;
-            uint8_t  top2 = SpecialEffectTarget_BD;
-
-            if((uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) 
-                  < (uint8_t)(back >> 24))
-            {
-               back = RENDERER_LINE[Layer_BG0][x];
-               top2 = SpecialEffectTarget_BG0;
-            }
-
-            if((uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) 
-                  < (uint8_t)(back >> 24))
-            {
-               back = RENDERER_LINE[Layer_BG1][x];
-               top2 = SpecialEffectTarget_BG1;
-            }
-
-            if((uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) 
-                  < (uint8_t)(back >> 24))
-            {
-               back = RENDERER_LINE[Layer_BG2][x];
-               top2 = SpecialEffectTarget_BG2;
-            }
-
-            if((uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) 
-                  < (uint8_t)(back >> 24))
-            {
-               back = RENDERER_LINE[Layer_BG3][x];
-               top2 = SpecialEffectTarget_BG3;
-            }
-
-            alpha_blend_brightness_switch();
-         }
-      }
-
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
+		const uint32_t pixel = pixels[x];
+		if((pixel >> 25) == priority)
+			mixPixel(save, windows, mix, x, (pixel & 0xFFFF) | bits |
+				((pixel & 0x10000) ? MIX_SEMI : 0), LayerMask_OBJ);
 	}
 }
 
-static void mode0RenderLineNoWindow (int renderer_idx)
+/* Whether the line is within a window vertically */
+static bool inWindowY(uint32_t vcount, uint32_t v)
 {
-   uint16_t* lineMix;
-   uint32_t backdrop;
-   int x;
+	const uint8_t v0 = v >> 8;
+	const uint8_t v1 = v & 0xFF;
+	return (uint8_t)(vcount - v0) < (uint8_t)(v1 - v0) || (v0 == v1 && v0 >= 0xe8);
+}
+
+/* Works out what windows enable in each pixel. The first one that has it
+ * counts: window 0, window 1, the object window, and the outside. */
+static void gfxDrawWindows(int renderer_idx, uint8_t *mask)
+{
+	int x;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	lineMix = GET_LINE_MIX;
+	memset(mask, RENDERER_R_WIN_Outside_Mask, 240);
 
-	backdrop = RENDERER_BACKDROP;
+	if((RENDERER_GRAPHICS_LAYERS & 0x9000) == 0x9000)
+	{
+		const uint8_t inside = RENDERER_R_WIN_OBJ_Mask;
+		for(x = 0; x < 240; x++)
+			if(!(RENDERER_LINE_OBJWIN[x] & 0x80000000))
+				mask[x] = inside;
+	}
 
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0)
-      gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
+	if(RENDERER_R_DISPCNT_Window_1_Display &&
+		inWindowY(RENDERER_R_VCOUNT, RENDERER_IO_REGISTERS[REG_WIN1V]))
+	{
+		const uint8_t inside = RENDERER_R_WIN_Window1_Mask;
+		for(x = 0; x < 240; x++)
+			if(RENDERER_GFX_IN_WIN[1][x])
+				mask[x] = inside;
+	}
 
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1)
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
+	if(RENDERER_R_DISPCNT_Window_0_Display &&
+		inWindowY(RENDERER_R_VCOUNT, RENDERER_IO_REGISTERS[REG_WIN0V]))
+	{
+		const uint8_t inside = RENDERER_R_WIN_Window0_Mask;
+		for(x = 0; x < 240; x++)
+			if(RENDERER_GFX_IN_WIN[0][x])
+				mask[x] = inside;
+	}
+}
 
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2)
-		gfxDrawTextScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_IO_REGISTERS[REG_BG2HOFS], RENDERER_IO_REGISTERS[REG_BG2VOFS]);
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3)
-		gfxDrawTextScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_IO_REGISTERS[REG_BG3HOFS], RENDERER_IO_REGISTERS[REG_BG3VOFS]);
+/* Applies the effects, where windows allow them. Semi-transparent objects blend
+ * with a 2nd target below them always, and they do nothing else. */
+static FORCE_INLINE void mixEffects(const int effect, const int windows,
+	mix_line *mix)
+{
+	const int blend_a = coeff[COLEV & 0x1F];
+	const int blend_b = coeff[(COLEV >> 8) & 0x1F];
+	const int brightness = coeff[COLY & 0x1F];
+	uint32_t x;
 
 	for(x = 0; x < 240; x++)
-   {
-      uint32_t color = backdrop;
-      uint8_t top    = SpecialEffectTarget_BD;
-
-      if(RENDERER_LINE[Layer_BG0][x] < color)
-      {
-         color = RENDERER_LINE[Layer_BG0][x];
-         top   = SpecialEffectTarget_BG0;
-      }
-
-      if(RENDERER_LINE[Layer_BG1][x] < (color & 0xFF000000))
-      {
-         color = RENDERER_LINE[Layer_BG1][x];
-         top   = SpecialEffectTarget_BG1;
-      }
-
-      if(RENDERER_LINE[Layer_BG2][x] < (color & 0xFF000000))
-      {
-         color = RENDERER_LINE[Layer_BG2][x];
-         top   = SpecialEffectTarget_BG2;
-      }
-
-      if(RENDERER_LINE[Layer_BG3][x] < (color & 0xFF000000))
-      {
-         color = RENDERER_LINE[Layer_BG3][x];
-         top   = SpecialEffectTarget_BG3;
-      }
-
-      if(RENDERER_LINE[Layer_OBJ][x] < (color & 0xFF000000))
-      {
-         color = RENDERER_LINE[Layer_OBJ][x];
-         top   = SpecialEffectTarget_OBJ;
-      }
-
-      if(!(color & 0x00010000))
-      {
-         switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-         {
-            case SpecialEffect_None:
-               break;
-            case SpecialEffect_Alpha_Blending:
-               if(RENDERER_R_BLDCNT_IsTarget1(top))
-               {
-                  uint32_t back = backdrop;
-                  uint8_t top2 = SpecialEffectTarget_BD;
-                  if((RENDERER_LINE[Layer_BG0][x] < back) && (top != SpecialEffectTarget_BG0))
-                  {
-                     back = RENDERER_LINE[Layer_BG0][x];
-                     top2 = SpecialEffectTarget_BG0;
-                  }
-
-                  if((RENDERER_LINE[Layer_BG1][x] < (back & 0xFF000000)) && (top != SpecialEffectTarget_BG1))
-                  {
-                     back = RENDERER_LINE[Layer_BG1][x];
-                     top2 = SpecialEffectTarget_BG1;
-                  }
-
-                  if((RENDERER_LINE[Layer_BG2][x] < (back & 0xFF000000)) && (top != SpecialEffectTarget_BG2))
-                  {
-                     back = RENDERER_LINE[Layer_BG2][x];
-                     top2 = SpecialEffectTarget_BG2;
-                  }
-
-                  if((RENDERER_LINE[Layer_BG3][x] < (back & 0xFF000000)) && (top != SpecialEffectTarget_BG3))
-                  {
-                     back = RENDERER_LINE[Layer_BG3][x];
-                     top2 = SpecialEffectTarget_BG3;
-                  }
-
-                  if((RENDERER_LINE[Layer_OBJ][x] < (back & 0xFF000000)) && (top != SpecialEffectTarget_OBJ))
-                  {
-                     back = RENDERER_LINE[Layer_OBJ][x];
-                     top2 = SpecialEffectTarget_OBJ;
-                  }
-
-                  if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-                  {
-                     GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-                  }
-
-               }
-               break;
-            case SpecialEffect_Brightness_Increase:
-               if(RENDERER_R_BLDCNT_IsTarget1(top))
-                  color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-               break;
-            case SpecialEffect_Brightness_Decrease:
-               if(RENDERER_R_BLDCNT_IsTarget1(top))
-                  color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-               break;
-         }
-      }
-      else
-      {
-         /* semi-transparent OBJ */
-         uint32_t back = backdrop;
-         uint8_t top2 = SpecialEffectTarget_BD;
-
-         if(RENDERER_LINE[Layer_BG0][x] < back) {
-            back = RENDERER_LINE[Layer_BG0][x];
-            top2 = SpecialEffectTarget_BG0;
-         }
-
-         if(RENDERER_LINE[Layer_BG1][x] < (back & 0xFF000000)) {
-            back = RENDERER_LINE[Layer_BG1][x];
-            top2 = SpecialEffectTarget_BG1;
-         }
-
-         if(RENDERER_LINE[Layer_BG2][x] < (back & 0xFF000000)) {
-            back = RENDERER_LINE[Layer_BG2][x];
-            top2 = SpecialEffectTarget_BG2;
-         }
-
-         if(RENDERER_LINE[Layer_BG3][x] < (back & 0xFF000000)) {
-            back = RENDERER_LINE[Layer_BG3][x];
-            top2 = SpecialEffectTarget_BG3;
-         }
-
-         alpha_blend_brightness_switch();
-      }
-
-      lineMix[x] = CONVERT_COLOR(color);
-   }
-}
-
-static void mode0RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display) {
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = ((v0 == v1) && (v0 >= 0xe8));
-		if(v1 >= v0)
-			inWindow0 |= (RENDERER_R_VCOUNT >= v0 && RENDERER_R_VCOUNT < v1);
-		else
-			inWindow0 |= (RENDERER_R_VCOUNT >= v0 || RENDERER_R_VCOUNT < v1);
-	}
-	if(RENDERER_R_DISPCNT_Window_1_Display) {
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = ((v0 == v1) && (v0 >= 0xe8));
-		if(v1 >= v0)
-			inWindow1 |= (RENDERER_R_VCOUNT >= v0 && RENDERER_R_VCOUNT < v1);
-		else
-			inWindow1 |= (RENDERER_R_VCOUNT >= v0 || RENDERER_R_VCOUNT < v1);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0) {
-		gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1) {
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawTextScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_IO_REGISTERS[REG_BG2HOFS], RENDERER_IO_REGISTERS[REG_BG2VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3) {
-		gfxDrawTextScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_IO_REGISTERS[REG_BG3HOFS], RENDERER_IO_REGISTERS[REG_BG3VOFS]);
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
 	{
-		int x;
-		for(x = 0; x < 240; x++) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
+		uint32_t color = mix->top[x];
 
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000)) {
-			mask = RENDERER_R_WIN_OBJ_Mask;
-		}
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		if((mask & LayerMask_BG0) && (RENDERER_LINE[Layer_BG0][x] < color)) {
-			color = RENDERER_LINE[Layer_BG0][x];
-			top = SpecialEffectTarget_BG0;
-		}
-
-		if((mask & LayerMask_BG1) && ((uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(color >> 24))) {
-			color = RENDERER_LINE[Layer_BG1][x];
-			top = SpecialEffectTarget_BG1;
-		}
-
-		if((mask & LayerMask_BG2) && ((uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(color >> 24))) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((mask & LayerMask_BG3) && ((uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(color >> 24))) {
-			color = RENDERER_LINE[Layer_BG3][x];
-			top = SpecialEffectTarget_BG3;
-		}
-
-		if((mask & LayerMask_OBJ) && ((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >> 24))) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(color & 0x00010000)
+		if((color & MIX_SEMI) || (effect == SpecialEffect_Alpha_Blending &&
+			(color & MIX_TARGET1) &&
+			(!windows || (mix->mask[x] & LayerMask_SFX))))
 		{
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG0) && ((uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) < (uint8_t)(back >> 24))) {
-				back = RENDERER_LINE[Layer_BG0][x];
-				top2 = SpecialEffectTarget_BG0;
+			if(mix->below[x] & MIX_TARGET2)
+			{
+				GFX_ALPHA_BLEND(color, mix->below[x], blend_a, blend_b);
+				mix->top[x] = color;
 			}
-
-			if((mask & LayerMask_BG1) && ((uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(back >> 24))) {
-				back = RENDERER_LINE[Layer_BG1][x];
-				top2 = SpecialEffectTarget_BG1;
-			}
-
-			if((mask & LayerMask_BG2) && ((uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24))) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			if((mask & LayerMask_BG3) && ((uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(back >> 24))) {
-				back = RENDERER_LINE[Layer_BG3][x];
-				top2 = SpecialEffectTarget_BG3;
-			}
-
-			alpha_blend_brightness_switch();
 		}
-		else if((mask & LayerMask_SFX) && (RENDERER_R_BLDCNT_IsTarget1(top)))
+		else if(effect >= SpecialEffect_Brightness_Increase &&
+			(color & MIX_TARGET1) &&
+			(!windows || (mix->mask[x] & LayerMask_SFX)))
+			mix->top[x] = (effect == SpecialEffect_Brightness_Increase) ?
+				gfxIncreaseBrightness(color, brightness) :
+				gfxDecreaseBrightness(color, brightness);
+	}
+}
+
+/* Draws an affine background or a bitmap to its line. If the layer is off,
+ * its position does not change. */
+/*
+Draws a line of any mode. type is 0 without effects nor windows, 1 with effects
+and 2 with windows.
+
+Mode 0 has four text backgrounds, mode 1 has two of them and an affine one, and
+mode 2 has two affine ones. Modes 3 to 5 have a bitmap as background 2: 240x160
+with 15 bit colors, 240x160 with a palette and two pages, and 160x128 with 15 bit
+colors and two pages.
+*/
+static void gfxDrawLine(int renderer_idx, int mode, int type)
+{
+	/* The backgrounds of each mode, and those that are not text ones */
+	static const uint8_t mode_layers[8] = { 0xF, 0x7, 0xC, 0x4, 0x4, 0x4, 0, 0 };
+	static const uint8_t mode_affine[8] = { 0x0, 0x4, 0xC, 0x4, 0x4, 0x4, 0, 0 };
+	const bool windows = (type == 2);
+	uint32_t layers;
+	uint32_t affine;
+	uint32_t effect;
+	uint32_t backdrop;
+	uint32_t bits[6];
+	uint32_t targets = 0;
+	uint16_t *lineMix;
+	bool semi;
+	int priority, layer, x;
+	mix_line mix;
+	INIT_RENDERER_CONTEXT(renderer_idx);
+
+	lineMix = GET_LINE_MIX;
+	layers = (RENDERER_GRAPHICS_LAYERS >> 8) & mode_layers[mode];
+	affine = layers & mode_affine[mode];
+	effect = type ? RENDERER_R_BLDCNT_Color_Special_Effect : SpecialEffect_None;
+	semi = RENDERER_OBJ_SEMI;
+
+	for(layer = 0; layer < 6; layer++)
+	{
+		bits[layer] = RENDERER_R_BLDCNT_IsTarget2(1 << layer) ? MIX_TARGET2 : 0;
+		if(effect != SpecialEffect_None && RENDERER_R_BLDCNT_IsTarget1(1 << layer))
 		{
-			/* special FX on in the window */
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-						if(((mask & LayerMask_BG0) && (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) < (uint8_t)(back >> 24)) && top != SpecialEffectTarget_BG0)
-						{
-							back = RENDERER_LINE[Layer_BG0][x];
-							top2 = SpecialEffectTarget_BG0;
-						}
-
-						if(((mask & LayerMask_BG1) && (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(back >> 24)) && top != SpecialEffectTarget_BG1)
-						{
-							back = RENDERER_LINE[Layer_BG1][x];
-							top2 = SpecialEffectTarget_BG1;
-						}
-
-						if(((mask & LayerMask_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24)) && top != SpecialEffectTarget_BG2)
-						{
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if(((mask & LayerMask_BG3) && (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(back >> 24)) && top != SpecialEffectTarget_BG3)
-						{
-							back = RENDERER_LINE[Layer_BG3][x];
-							top2 = SpecialEffectTarget_BG3;
-						}
-
-						if(((mask & LayerMask_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) && top != SpecialEffectTarget_OBJ) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
+			bits[layer] |= MIX_TARGET1;
+			targets |= 1 << layer;
 		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-}
-
-/*
-Mode 1 is a tiled graphics mode, but with background layer 2 supporting scaling and rotation.
-There is no layer 3 in this mode.
-Layers 0 and 1 can be either 16 colours (with 16 different palettes) or 256 colours.
-There are 1024 tiles available.
-Layer 2 is 256 colours and allows only 256 tiles.
-
-These routines only render a single line at a time, because of the way the GBA does events.
-*/
-
-static void mode1RenderLine (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0) {
-		gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
 	}
 
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1) {
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
-	}
+	if(windows)
+		gfxDrawWindows(renderer_idx, mix.mask);
 
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
+	backdrop = PAL_U16[0] | bits[5];
+	for(x = 0; x < 240; x++)
+		mix.top[x] = backdrop;
+	/* The backdrop counts as what is below it too */
+	if(effect == SpecialEffect_Alpha_Blending && (targets & (1 << 5)))
+		memcpy(mix.below, mix.top, sizeof(mix.below));
 
+	for(priority = 3; priority >= 0; priority--)
 	{
-		uint32_t x;
-		for(x = 0; x < 240u; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
+		bool save;
 
-		uint8_t li1 = (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24);
-		uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-		uint8_t li4 = (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24);
-
-		uint8_t r = 	(li2 < li1) ? (li2) : (li1);
-
-		if(li4 < r){
-			r = 	(li4);
-		}
-
-		if(RENDERER_LINE[Layer_BG0][x] < backdrop) {
-			color = RENDERER_LINE[Layer_BG0][x];
-			top = SpecialEffectTarget_BG0;
-		}
-
-		if(r < (uint8_t)(color >> 24)) {
-			if(r == li1){
-				color = RENDERER_LINE[Layer_BG1][x];
-				top = SpecialEffectTarget_BG1;
-			}else if(r == li2){
-				color = RENDERER_LINE[Layer_BG2][x];
-				top = SpecialEffectTarget_BG2;
-			}else if(r == li4){
-				color = RENDERER_LINE[Layer_OBJ][x];
-				top = SpecialEffectTarget_OBJ;
-				if((color & 0x00010000))
-				{
-					/* semi-transparent OBJ */
-					uint32_t back = backdrop;
-					uint8_t top2 = SpecialEffectTarget_BD;
-
-					uint8_t li0 = (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24);
-					uint8_t li1 = (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24);
-					uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-					uint8_t r = 	(li1 < li0) ? (li1) : (li0);
-
-					if(li2 < r) {
-						r =  (li2);
-					}
-
-					if(r < (uint8_t)(back >> 24)) {
-						if(r == li0){
-							back = RENDERER_LINE[Layer_BG0][x];
-							top2 = SpecialEffectTarget_BG0;
-						}else if(r == li1){
-							back = RENDERER_LINE[Layer_BG1][x];
-							top2 = SpecialEffectTarget_BG1;
-						}else if(r == li2){
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-					}
-
-					alpha_blend_brightness_switch();
-				}
-			}
-		}
-
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode1RenderLineNoWindow (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0) {
-		gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1) {
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		uint8_t li1 = (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24);
-		uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-		uint8_t li4 = (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24);
-
-		uint8_t r = 	(li2 < li1) ? (li2) : (li1);
-
-		if(li4 < r){
-			r = 	(li4);
-		}
-
-		if(RENDERER_LINE[Layer_BG0][x] < backdrop) {
-			color = RENDERER_LINE[Layer_BG0][x];
-			top = SpecialEffectTarget_BG0;
-		}
-
-		if(r < (uint8_t)(color >> 24)) {
-			if(r == li1){
-				color = RENDERER_LINE[Layer_BG1][x];
-				top = SpecialEffectTarget_BG1;
-			}else if(r == li2){
-				color = RENDERER_LINE[Layer_BG2][x];
-				top = SpecialEffectTarget_BG2;
-			}else if(r == li4){
-				color = RENDERER_LINE[Layer_OBJ][x];
-				top = SpecialEffectTarget_OBJ;
-			}
-		}
-
-		if(!(color & 0x00010000)) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((top != SpecialEffectTarget_BG0) && (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG0][x];
-							top2 = SpecialEffectTarget_BG0;
-						}
-
-						if((top != SpecialEffectTarget_BG1) && (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG1][x];
-							top2 = SpecialEffectTarget_BG1;
-						}
-
-						if((top != SpecialEffectTarget_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		} else {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			uint8_t li0 = (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24);
-			uint8_t li1 = (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24);
-			uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-
-			uint8_t r = 	(li1 < li0) ? (li1) : (li0);
-
-			if(li2 < r) {
-				r =  (li2);
-			}
-
-			if(r < (uint8_t)(back >> 24))
-			{
-				if(r == li0)
-				{
-					back = RENDERER_LINE[Layer_BG0][x];
-					top2 = SpecialEffectTarget_BG0;
-				}
-				else if(r == li1)
-				{
-					back = RENDERER_LINE[Layer_BG1][x];
-					top2 = SpecialEffectTarget_BG1;
-				}
-				else if(r == li2)
-				{
-					back = RENDERER_LINE[Layer_BG2][x];
-					top2 = SpecialEffectTarget_BG2;
-				}
-			}
-
-			alpha_blend_brightness_switch();
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode1RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-	if(RENDERER_R_DISPCNT_Window_1_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG0) {
-		gfxDrawTextScreen(Layer_BG0, renderer_idx, RENDERER_IO_REGISTERS[REG_BG0CNT], RENDERER_IO_REGISTERS[REG_BG0HOFS], RENDERER_IO_REGISTERS[REG_BG0VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG1) {
-		gfxDrawTextScreen(Layer_BG1, renderer_idx, RENDERER_IO_REGISTERS[REG_BG1CNT], RENDERER_IO_REGISTERS[REG_BG1HOFS], RENDERER_IO_REGISTERS[REG_BG1VOFS]);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
-
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000)) {
-			mask = RENDERER_R_WIN_OBJ_Mask;
-		}
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		/* At the very least, move the inexpensive 'mask' operation up front */
-		if((mask & LayerMask_BG0) && RENDERER_LINE[Layer_BG0][x] < backdrop) {
-			color = RENDERER_LINE[Layer_BG0][x];
-			top = SpecialEffectTarget_BG0;
-		}
-
-		if((mask & LayerMask_BG1) && (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_BG1][x];
-			top = SpecialEffectTarget_BG1;
-		}
-
-		if((mask & LayerMask_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((mask & LayerMask_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(color & 0x00010000) {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG0) && (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) < (uint8_t)(backdrop >> 24)) {
-				back = RENDERER_LINE[Layer_BG0][x];
-				top2 = SpecialEffectTarget_BG0;
-			}
-
-			if((mask & LayerMask_BG1) && (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(back >> 24)) {
-				back = RENDERER_LINE[Layer_BG1][x];
-				top2 = SpecialEffectTarget_BG1;
-			}
-
-			if((mask & LayerMask_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24)) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		} else if(mask & LayerMask_SFX) {
-			/* special FX on the window */
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((mask & LayerMask_BG0) && (top != SpecialEffectTarget_BG0) && (uint8_t)(RENDERER_LINE[Layer_BG0][x]>>24) < (uint8_t)(backdrop >> 24)) {
-							back = RENDERER_LINE[Layer_BG0][x];
-							top2 = SpecialEffectTarget_BG0;
-						}
-
-						if((mask & LayerMask_BG1) && (top != SpecialEffectTarget_BG1) && (uint8_t)(RENDERER_LINE[Layer_BG1][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG1][x];
-							top2 = SpecialEffectTarget_BG1;
-						}
-
-						if((mask & LayerMask_BG2) && (top != SpecialEffectTarget_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((mask & LayerMask_OBJ) && (top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-/*
-Mode 2 is a 256 colour tiled graphics mode which supports scaling and rotation.
-There is no background layer 0 or 1 in this mode. Only background layers 2 and 3.
-There are 256 tiles available.
-It does not support flipping.
-
-These routines only render a single line at a time, because of the way the GBA does events.
-*/
-
-static void mode2RenderLine (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3) {
-		gfxDrawRotScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_BG3X_L, RENDERER_BG3X_H, RENDERER_BG3Y_L, RENDERER_BG3Y_H,
-				RENDERER_IO_REGISTERS[REG_BG3PA], RENDERER_IO_REGISTERS[REG_BG3PB], RENDERER_IO_REGISTERS[REG_BG3PC], RENDERER_IO_REGISTERS[REG_BG3PD],
-				&RENDERER_BG3X, &RENDERER_BG3Y, RENDERER_BG3C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-		uint8_t li3 = (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24);
-		uint8_t li4 = (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24);
-
-		uint8_t r = 	(li3 < li2) ? (li3) : (li2);
-
-		if(li4 < r){
-			r = 	(li4);
-		}
-
-		if(r < (uint8_t)(color >> 24)) {
-			if(r == li2){
-				color = RENDERER_LINE[Layer_BG2][x];
-				top = SpecialEffectTarget_BG2;
-			}else if(r == li3){
-				color = RENDERER_LINE[Layer_BG3][x];
-				top = SpecialEffectTarget_BG3;
-			}else if(r == li4){
-				color = RENDERER_LINE[Layer_OBJ][x];
-				top = SpecialEffectTarget_OBJ;
-
-				if(color & 0x00010000) {
-					/* semi-transparent OBJ */
-					uint32_t back = backdrop;
-					uint8_t top2 = SpecialEffectTarget_BD;
-
-					uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-					uint8_t li3 = (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24);
-					uint8_t r = 	(li3 < li2) ? (li3) : (li2);
-
-					if(r < (uint8_t)(back >> 24)) {
-						if(r == li2){
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}else if(r == li3){
-							back = RENDERER_LINE[Layer_BG3][x];
-							top2 = SpecialEffectTarget_BG3;
-						}
-					}
-
-					alpha_blend_brightness_switch();
-				}
-			}
-		}
-
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-	RENDERER_BG3C = 0;
-#endif
-}
-
-static void mode2RenderLineNoWindow (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3) {
-		gfxDrawRotScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_BG3X_L, RENDERER_BG3X_H, RENDERER_BG3Y_L, RENDERER_BG3Y_H,
-				RENDERER_IO_REGISTERS[REG_BG3PA], RENDERER_IO_REGISTERS[REG_BG3PB], RENDERER_IO_REGISTERS[REG_BG3PC], RENDERER_IO_REGISTERS[REG_BG3PD],
-				&RENDERER_BG3X, &RENDERER_BG3Y, RENDERER_BG3C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-		uint8_t li3 = (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24);
-		uint8_t li4 = (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24);
-
-		uint8_t r = 	(li3 < li2) ? (li3) : (li2);
-
-		if(li4 < r){
-			r = 	(li4);
-		}
-
-		if(r < (uint8_t)(color >> 24)) {
-			if(r == li2){
-				color = RENDERER_LINE[Layer_BG2][x];
-				top = SpecialEffectTarget_BG2;
-			}else if(r == li3){
-				color = RENDERER_LINE[Layer_BG3][x];
-				top = SpecialEffectTarget_BG3;
-			}else if(r == li4){
-				color = RENDERER_LINE[Layer_OBJ][x];
-				top = SpecialEffectTarget_OBJ;
-			}
-		}
-
-		if(!(color & 0x00010000)) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((top != SpecialEffectTarget_BG2) && (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((top != SpecialEffectTarget_BG3) && (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG3][x];
-							top2 = SpecialEffectTarget_BG3;
-						}
-
-						if((top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		} else {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			uint8_t li2 = (uint8_t)(RENDERER_LINE[Layer_BG2][x]>>24);
-			uint8_t li3 = (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24);
-			uint8_t r = 	(li3 < li2) ? (li3) : (li2);
-
-			if(r < (uint8_t)(back >> 24)) {
-				if(r == li2){
-					back = RENDERER_LINE[Layer_BG2][x];
-					top2 = SpecialEffectTarget_BG2;
-				}else if(r == li3){
-					back = RENDERER_LINE[Layer_BG3][x];
-					top2 = SpecialEffectTarget_BG3;
-				}
-			}
-
-			alpha_blend_brightness_switch();
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-	RENDERER_BG3C = 0;
-#endif
-}
-
-static void mode2RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-
-	backdrop = RENDERER_BACKDROP;
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-	if(RENDERER_R_DISPCNT_Window_1_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen(Layer_BG2, renderer_idx, RENDERER_IO_REGISTERS[REG_BG2CNT], RENDERER_BG2X_L, RENDERER_BG2X_H, RENDERER_BG2Y_L, RENDERER_BG2Y_H,
-				RENDERER_IO_REGISTERS[REG_BG2PA], RENDERER_IO_REGISTERS[REG_BG2PB], RENDERER_IO_REGISTERS[REG_BG2PC], RENDERER_IO_REGISTERS[REG_BG2PD],
-				&RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG3) {
-		gfxDrawRotScreen(Layer_BG3, renderer_idx, RENDERER_IO_REGISTERS[REG_BG3CNT], RENDERER_BG3X_L, RENDERER_BG3X_H, RENDERER_BG3Y_L, RENDERER_BG3Y_H,
-				RENDERER_IO_REGISTERS[REG_BG3PA], RENDERER_IO_REGISTERS[REG_BG3PB], RENDERER_IO_REGISTERS[REG_BG3PC], RENDERER_IO_REGISTERS[REG_BG3PD],
-				&RENDERER_BG3X, &RENDERER_BG3Y, RENDERER_BG3C);
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
-	{
-		int x;
-		for(x = 0; x < 240; x++) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
-
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000)) {
-			mask = RENDERER_R_WIN_OBJ_Mask;
-		}
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < color) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((mask & LayerMask_BG3) && (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_BG3][x];
-			top = SpecialEffectTarget_BG3;
-		}
-
-		if((mask & LayerMask_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(color & 0x00010000) {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < back) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			if((mask & LayerMask_BG3) && (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(back >> 24)) {
-				back = RENDERER_LINE[Layer_BG3][x];
-				top2 = SpecialEffectTarget_BG3;
-			}
-
-			alpha_blend_brightness_switch();
-		} else if(mask & LayerMask_SFX) {
-			/* special FX on the window */
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((mask & LayerMask_BG2) && (top != SpecialEffectTarget_BG2) && RENDERER_LINE[Layer_BG2][x] < back) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((mask & LayerMask_BG3) && (top != SpecialEffectTarget_BG3) && (uint8_t)(RENDERER_LINE[Layer_BG3][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_BG3][x];
-							top2 = SpecialEffectTarget_BG3;
-						}
-
-						if((mask & LayerMask_OBJ) && (top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-	RENDERER_BG3C = 0;
-#endif
-}
-
-/*
-Mode 3 is a 15-bit (32768) colour bitmap graphics mode.
-It has a single layer, background layer 2, the same size as the screen.
-It doesn't support paging, scrolling, flipping, rotation or tiles.
-
-These routines only render a single line at a time, because of the way the GBA does events.
-*/
-
-static void mode3RenderLine (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t background;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < color) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-
-			if(color & 0x00010000) {
-				/* semi-transparent OBJ */
-				uint32_t back = background;
-				uint8_t top2 = SpecialEffectTarget_BD;
-
-				if(RENDERER_LINE[Layer_BG2][x] < background) {
-					back = RENDERER_LINE[Layer_BG2][x];
-					top2 = SpecialEffectTarget_BG2;
-				}
-
-				alpha_blend_brightness_switch();
-			}
-		}
-
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode3RenderLineNoWindow (int renderer_idx)
-{
-uint16_t* lineMix;
-uint32_t background;
-INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < background) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(!(color & 0x00010000)) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = background;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if(top != SpecialEffectTarget_BG2 && (RENDERER_LINE[Layer_BG2][x] < background) ) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if(top != SpecialEffectTarget_OBJ && ((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24))) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		} else {
-			/* semi-transparent OBJ */
-			uint32_t back = background;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if(RENDERER_LINE[Layer_BG2][x] < background) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode3RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t background;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Window_1_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
-
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000)) {
-			mask = RENDERER_R_WIN_OBJ_Mask;
-		}
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < background) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((mask & LayerMask_OBJ) && ((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24))) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(color & 0x00010000) {
-			/* semi-transparent OBJ */
-			uint32_t back = background;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < background) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		} else if(mask & LayerMask_SFX) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = background;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((mask & LayerMask_BG2) && (top != SpecialEffectTarget_BG2) && RENDERER_LINE[Layer_BG2][x] < back) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((mask & LayerMask_OBJ) && (top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-/*
-Mode 4 is a 256 colour bitmap graphics mode with 2 swappable pages.
-It has a single layer, background layer 2, the same size as the screen.
-It doesn't support scrolling, flipping, rotation or tiles.
-
-These routines only render a single line at a time, because of the way the GBA does events.
-*/
-
-static void mode4RenderLine (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen256(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x)
-	{
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < backdrop) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-
-			if(color & 0x00010000) {
-				/* semi-transparent OBJ */
-				uint32_t back = backdrop;
-				uint8_t top2 = SpecialEffectTarget_BD;
-
-				if(RENDERER_LINE[Layer_BG2][x] < backdrop) {
-					back = RENDERER_LINE[Layer_BG2][x];
-					top2 = SpecialEffectTarget_BG2;
-				}
-
-				alpha_blend_brightness_switch();
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode4RenderLineNoWindow (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	backdrop = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen256(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x)
-	{
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < backdrop) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >> 24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(!(color & 0x00010000)) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((top != SpecialEffectTarget_BG2) && RENDERER_LINE[Layer_BG2][x] < backdrop) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		} else {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if(RENDERER_LINE[Layer_BG2][x] < back) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode4RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t backdrop;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	backdrop = RENDERER_BACKDROP;
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Window_1_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen256(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = backdrop;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
-
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000))
-			mask = RENDERER_R_WIN_OBJ_Mask;
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		if((mask & LayerMask_BG2) && (RENDERER_LINE[Layer_BG2][x] < backdrop))
+		for(layer = Layer_BG3; layer >= Layer_BG0; layer--)
 		{
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
+			if(!(layers & (1 << layer)) ||
+				(RENDERER_IO_REGISTERS[REG_BG0CNT + layer] & 3) != priority)
+				continue;
+
+			save = effect == SpecialEffect_Alpha_Blending &&
+				(targets & (1 << layer)) != 0;
+			if(affine & (1 << layer))
+				gfxDrawAffineScreen(layer, renderer_idx, mode, &mix, save, windows,
+					bits[layer]);
+			else
+				gfxDrawTextScreen(layer, renderer_idx, &mix, save, windows,
+					bits[layer]);
 		}
 
-		if((mask & LayerMask_OBJ) && ((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24)))
+		x = RENDERER_OBJ_LEFT[priority];
+		if(x < RENDERER_OBJ_RIGHT[priority])
 		{
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
+			save = semi || (effect == SpecialEffect_Alpha_Blending &&
+				(targets & LayerMask_OBJ) != 0);
+			if(save)
+				mixObjects(1, windows, &mix, RENDERER_LINE_OBJ, priority,
+					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
+			else if(windows)
+				mixObjects(0, 1, &mix, RENDERER_LINE_OBJ, priority,
+					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
+			else
+				mixObjects(0, 0, &mix, RENDERER_LINE_OBJ, priority,
+					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
 		}
+	}
 
-		if(color & 0x00010000) {
-			/* semi-transparent OBJ */
-			uint32_t back = backdrop;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < back) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		} else if(mask & LayerMask_SFX) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = backdrop;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((mask & LayerMask_BG2) && (top != SpecialEffectTarget_BG2) && (RENDERER_LINE[Layer_BG2][x] < backdrop)) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((mask & LayerMask_OBJ) && (top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
+	if(semi || targets)
+	{
+		switch(effect)
+		{
+			case SpecialEffect_None:
+				mixEffects(SpecialEffect_None, 0, &mix);
+				break;
+			case SpecialEffect_Alpha_Blending:
+				mixEffects(SpecialEffect_Alpha_Blending, windows, &mix);
+				break;
+			case SpecialEffect_Brightness_Increase:
+				mixEffects(SpecialEffect_Brightness_Increase, windows, &mix);
+				break;
+			case SpecialEffect_Brightness_Decrease:
+				mixEffects(SpecialEffect_Brightness_Decrease, windows, &mix);
+				break;
 		}
+	}
 
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
+	for(x = 0; x < 240; x++)
+		lineMix[x] = CONVERT_COLOR(mix.top[x]);
 
 #if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-/*
-Mode 5 is a low resolution (160x128) 15-bit colour bitmap graphics mode
-with 2 swappable pages!
-It has a single layer, background layer 2, lower resolution than the screen.
-It doesn't support scrolling, flipping, rotation or tiles.
-
-These routines only render a single line at a time, because of the way the GBA does events.
-*/
-
-static void mode5RenderLine (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t background;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit160(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < background) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-
-			if(color & 0x00010000) {
-				/* semi-transparent OBJ */
-				uint32_t back = background;
-				uint8_t top2 = SpecialEffectTarget_BD;
-
-				if(RENDERER_LINE[Layer_BG2][x] < back) {
-					back = RENDERER_LINE[Layer_BG2][x];
-					top2 = SpecialEffectTarget_BG2;
-				}
-
-				alpha_blend_brightness_switch();
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode5RenderLineNoWindow (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t background;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit160(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-
-		if(RENDERER_LINE[Layer_BG2][x] < background) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24)) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(!(color & 0x00010000)) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = background;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((top != SpecialEffectTarget_BG2) && RENDERER_LINE[Layer_BG2][x] < background) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		} else {
-			/* semi-transparent OBJ */
-			uint32_t back = background;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if(RENDERER_LINE[Layer_BG2][x] < back) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
-#endif
-}
-
-static void mode5RenderLineAll (int renderer_idx)
-{
-	uint16_t* lineMix;
-	uint32_t background;
-	bool inWindow0;
-	bool inWindow1;
-	uint8_t inWin0Mask;
-	uint8_t inWin1Mask;
-	uint8_t outMask;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineMix = GET_LINE_MIX;
-	background = RENDERER_BACKDROP;
-
-	if(RENDERER_R_DISPCNT_Screen_Display_BG2) {
-		gfxDrawRotScreen16Bit160(renderer_idx, &RENDERER_BG2X, &RENDERER_BG2Y, RENDERER_BG2C);
-	}
-
-	inWindow0 = false;
-	inWindow1 = false;
-
-	if(RENDERER_R_DISPCNT_Window_0_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window0_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window0_Y2;
-		inWindow0 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	if(RENDERER_R_DISPCNT_Window_1_Display)
-	{
-		uint8_t v0 = RENDERER_R_WIN_Window1_Y1;
-		uint8_t v1 = RENDERER_R_WIN_Window1_Y2;
-		inWindow1 = (uint8_t)(RENDERER_R_VCOUNT - v0) < (uint8_t)(v1 - v0) || ((v0 == v1) && (v0 >= 0xe8));
-	}
-
-	inWin0Mask = RENDERER_R_WIN_Window0_Mask;
-	inWin1Mask = RENDERER_R_WIN_Window1_Mask;
-	outMask = RENDERER_R_WIN_Outside_Mask;
-
-	{
-		int x;
-		for(x = 0; x < 240; ++x) {
-		uint32_t color = background;
-		uint8_t top = SpecialEffectTarget_BD;
-		uint8_t mask = outMask;
-
-		if(!(RENDERER_LINE[Layer_WIN_OBJ][x] & 0x80000000)) {
-			mask = RENDERER_R_WIN_OBJ_Mask;
-		}
-
-		mask = SELECT(inWindow1 && RENDERER_GFX_IN_WIN[1][x], inWin1Mask, mask);
-		mask = SELECT(inWindow0 && RENDERER_GFX_IN_WIN[0][x], inWin0Mask, mask);
-
-		if((mask & LayerMask_BG2) && (RENDERER_LINE[Layer_BG2][x] < background)) {
-			color = RENDERER_LINE[Layer_BG2][x];
-			top = SpecialEffectTarget_BG2;
-		}
-
-		if((mask & LayerMask_OBJ) && ((uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(color >>24))) {
-			color = RENDERER_LINE[Layer_OBJ][x];
-			top = SpecialEffectTarget_OBJ;
-		}
-
-		if(color & 0x00010000) {
-			/* semi-transparent OBJ */
-			uint32_t back = background;
-			uint8_t top2 = SpecialEffectTarget_BD;
-
-			if((mask & LayerMask_BG2) && RENDERER_LINE[Layer_BG2][x] < back) {
-				back = RENDERER_LINE[Layer_BG2][x];
-				top2 = SpecialEffectTarget_BG2;
-			}
-
-			alpha_blend_brightness_switch();
-		} else if(mask & LayerMask_SFX) {
-			switch(RENDERER_R_BLDCNT_Color_Special_Effect)
-			{
-				case SpecialEffect_None:
-					break;
-				case SpecialEffect_Alpha_Blending:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-					{
-						uint32_t back = background;
-						uint8_t top2 = SpecialEffectTarget_BD;
-
-						if((mask & LayerMask_BG2) && (top != SpecialEffectTarget_BG2) && (RENDERER_LINE[Layer_BG2][x] < background)) {
-							back = RENDERER_LINE[Layer_BG2][x];
-							top2 = SpecialEffectTarget_BG2;
-						}
-
-						if((mask & LayerMask_OBJ) && (top != SpecialEffectTarget_OBJ) && (uint8_t)(RENDERER_LINE[Layer_OBJ][x]>>24) < (uint8_t)(back >> 24)) {
-							back = RENDERER_LINE[Layer_OBJ][x];
-							top2 = SpecialEffectTarget_OBJ;
-						}
-
-						if(RENDERER_R_BLDCNT_IsTarget2(top2) && color < 0x80000000)
-						{
-							GFX_ALPHA_BLEND(color, back, coeff[COLEV & 0x1F], coeff[(COLEV >> 8) & 0x1F]);
-						}
-					}
-					break;
-				case SpecialEffect_Brightness_Increase:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxIncreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-				case SpecialEffect_Brightness_Decrease:
-					if(RENDERER_R_BLDCNT_IsTarget1(top))
-						color = gfxDecreaseBrightness(color, coeff[COLY & 0x1F]);
-					break;
-			}
-		}
-
-		lineMix[x] = CONVERT_COLOR(color);
-	}
-	}
-
-#if !THREADED_RENDERER
-	RENDERER_BG2C = 0;
+	if(mode)
+		RENDERER_BG2C = 0;
+	if(mode == 2)
+		RENDERER_BG3C = 0;
 #endif
 }
 
@@ -11701,27 +9326,15 @@ static INLINE void renderer_process_line(int renderer_idx)
 {
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	if(renderer_ctx.background_ver < threaded_background_ver) {
-		renderer_ctx.background_ver = threaded_background_ver;
-		if(!RENDERER_R_DISPCNT_Screen_Display_BG0)
-			memset(renderer_ctx.line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-		if(!RENDERER_R_DISPCNT_Screen_Display_BG1)
-			memset(renderer_ctx.line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-		if(!RENDERER_R_DISPCNT_Screen_Display_BG2)
-			memset(renderer_ctx.line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-		if(!RENDERER_R_DISPCNT_Screen_Display_BG3)
-			memset(renderer_ctx.line[Layer_BG3], -1, 240 * sizeof(uint32_t));
-	}
-
-	memset(RENDERER_LINE[Layer_OBJ], -1, 240 * sizeof(uint32_t));
+	gfxClearSprites(renderer_idx);
 	if(renderer_ctx.draw_sprites) gfxDrawSprites(renderer_idx);
 
 	if(renderer_ctx.renderfunc_type == 2) {
-		memset(RENDERER_LINE[Layer_WIN_OBJ], -1, 240 * sizeof(uint32_t));
+		memset(RENDERER_LINE_OBJWIN, -1, 240 * sizeof(uint32_t));
 		if(renderer_ctx.draw_objwin) gfxDrawOBJWin(renderer_idx);
 	}
 
-	GetRenderFunc(renderer_idx, renderer_ctx.renderfunc_mode, renderer_ctx.renderfunc_type)(renderer_idx);
+	gfxDrawLine(renderer_idx, renderer_ctx.renderfunc_mode, renderer_ctx.renderfunc_type);
 
 	renderer_ctx.renderer_state = 0;
 }
@@ -11767,36 +9380,20 @@ static void threaded_renderer_loop(void* p) {
 	renderer_ctx.renderer_control = 0; /*loop is terminated. */
 }
 
-static void fetchBackgroundOffset(int video_mode) {
-	/*update gfxBG2X, gfxBG2Y, gfxBG3X, gfxBG3Y */
-	switch(video_mode) {
-	case 0:
-		break;
-	case 1:
-		fetchDrawRotScreen(io_registers[REG_BG2CNT], BG2X_L, BG2X_H, BG2Y_L, BG2Y_H,
-			io_registers[REG_BG2PA], io_registers[REG_BG2PB], io_registers[REG_BG2PC], io_registers[REG_BG2PD],
-			&gfxBG2X, &gfxBG2Y, gfxBG2Changed);
-		break;
-	case 2:
-		fetchDrawRotScreen(io_registers[REG_BG2CNT], BG2X_L, BG2X_H, BG2Y_L, BG2Y_H,
-			io_registers[REG_BG2PA], io_registers[REG_BG2PB], io_registers[REG_BG2PC], io_registers[REG_BG2PD],
-			&gfxBG2X, &gfxBG2Y, gfxBG2Changed);
-		fetchDrawRotScreen(io_registers[REG_BG3CNT], BG3X_L, BG3X_H, BG3Y_L, BG3Y_H,
-			io_registers[REG_BG3PA], io_registers[REG_BG3PB], io_registers[REG_BG3PC], io_registers[REG_BG3PD],
-			&gfxBG3X, &gfxBG3Y, gfxBG3Changed);
-		break;
-	case 3:
-		fetchDrawRotScreen16Bit(&gfxBG2X, &gfxBG2Y, gfxBG2Changed);
-		break;
-	case 4:
-		fetchDrawRotScreen256(&gfxBG2X, &gfxBG2Y, gfxBG2Changed);
-		break;
-	case 5:
-		fetchDrawRotScreen16Bit160(&gfxBG2X, &gfxBG2Y, gfxBG2Changed);
-		break;
-	default:
-		return;
-	}
+/* The renderer has a copy of where the backgrounds are in this line, and this
+ * moves them on to the next one. */
+static void fetchBackgroundOffset(int video_mode)
+{
+	const int vcount = io_registers[REG_VCOUNT];
+
+	if(video_mode >= 1 && video_mode <= 5)
+		affineNextLine(&gfxBG2X, &gfxBG2Y, affineStart(BG2X_L, BG2X_H),
+			affineStart(BG2Y_L, BG2Y_H), &io_registers[REG_BG2PA],
+			vcount ? gfxBG2Changed : 3);
+	if(video_mode == 2)
+		affineNextLine(&gfxBG3X, &gfxBG3Y, affineStart(BG3X_L, BG3X_H),
+			affineStart(BG3Y_L, BG3Y_H), &io_registers[REG_BG3PA],
+			vcount ? gfxBG3Changed : 3);
 }
 
 static void postRender() {
@@ -11976,30 +9573,6 @@ static void postRender() {
       	renderfunc_type = 2; \
 }
 
-renderfunc_t GetRenderFunc(int renderer_idx, int mode, int type) {
-	switch((mode << 4) | type) {
-		case 0x00: return mode0RenderLine;
-		case 0x01: return mode0RenderLineNoWindow;
-		case 0x02: return mode0RenderLineAll;
-		case 0x10: return mode1RenderLine;
-		case 0x11: return mode1RenderLineNoWindow;
-		case 0x12: return mode1RenderLineAll;
-		case 0x20: return mode2RenderLine;
-		case 0x21: return mode2RenderLineNoWindow;
-		case 0x22: return mode2RenderLineAll;
-		case 0x30: return mode3RenderLine;
-		case 0x31: return mode3RenderLineNoWindow;
-		case 0x32: return mode3RenderLineAll;
-		case 0x40: return mode4RenderLine;
-		case 0x41: return mode4RenderLineNoWindow;
-		case 0x42: return mode4RenderLineAll;
-		case 0x50: return mode5RenderLine;
-		case 0x51: return mode5RenderLineNoWindow;
-		case 0x52: return mode5RenderLineAll;
-		default: return NULL;
-	}
-}
-
 bool CPUReadState(const uint8_t* data, unsigned size)
 {
 	int version;
@@ -12073,12 +9646,6 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 
 	CPUUpdateRender();
 
-#if !THREADED_RENDERER
-	memset(line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG3], -1, 240 * sizeof(uint32_t));
-#endif
 
 	CPUUpdateWindow0();
 	CPUUpdateWindow1();
@@ -12484,13 +10051,11 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x00: /* DISPCNT */
 			{
 				bool change;
-				bool changeBG;
 				uint16_t changeBGon;
 				if((value & 7) > 5) /* display modes 6,7 are prohibited - keep prior mode */
 					value = (value & ~7) | (io_registers[REG_DISPCNT] & 7);
 
 				change = (0 != ((io_registers[REG_DISPCNT] ^ value) & 0x80));
-				changeBG = (0 != ((io_registers[REG_DISPCNT] ^ value) & 0x0F00));
 				changeBGon = ((~io_registers[REG_DISPCNT]) & value) & 0x0F00; /* these layers are being activated */
 
 				{ uint16_t _v = (value & 0xFFF7); io_registers[REG_DISPCNT] = _v; UPDATE_REG(0x00, _v); }
@@ -12516,22 +10081,6 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 
 				CPUUpdateRender();
 
-				/* we only care about changes in BG0-BG3 */
-				if(changeBG)
-				{
-#if THREADED_RENDERER
-					++threaded_background_ver;
-#else
-					if(!R_DISPCNT_Screen_Display_BG0)
-						memset(line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-					if(!R_DISPCNT_Screen_Display_BG1)
-						memset(line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-					if(!R_DISPCNT_Screen_Display_BG2)
-						memset(line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-					if(!R_DISPCNT_Screen_Display_BG3)
-						memset(line[Layer_BG3], -1, 240 * sizeof(uint32_t));
-#endif
-				}
 				break;
 			}
 		case 0x04: /* DISPSTAT */
@@ -13209,12 +10758,6 @@ void CPUReset (void)
 	saveType = 0;
 	graphics.layerEnable = io_registers[REG_DISPCNT];
 
-#if !THREADED_RENDERER
-	memset(line[Layer_BG0], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG1], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG2], -1, 240 * sizeof(uint32_t));
-	memset(line[Layer_BG3], -1, 240 * sizeof(uint32_t));
-#endif
 
 	for(i = 0; i < 256; i++) {
 		map[i].address = 0;
@@ -13557,15 +11100,15 @@ updateLoop:
 						oam_native_sync(oam_native);
 #endif
 
-						memset(RENDERER_LINE[Layer_OBJ], -1, 240 * sizeof(uint32_t));	/* erase all sprites */
+						gfxClearSprites(0);
 						if(draw_sprites) gfxDrawSprites(0);
 
 						if(renderfunc_type == 2) {
-							memset(RENDERER_LINE[Layer_WIN_OBJ], -1, 240 * sizeof(uint32_t));	/* erase all OBJ Win */
+							memset(RENDERER_LINE_OBJWIN, -1, 240 * sizeof(uint32_t));	/* erase all OBJ Win */
 							if(draw_objwin) gfxDrawOBJWin(0);
 						}
 
-						GetRenderFunc(0, renderfunc_mode, renderfunc_type)(0);
+						gfxDrawLine(0, renderfunc_mode, renderfunc_type);
 #endif
 #if USE_FRAME_SKIP
 					}

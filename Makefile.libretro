@@ -1,6 +1,5 @@
 DEBUG=0
 FRONTEND_SUPPORTS_RGB565=1
-TILED_RENDERING=0
 STATIC_LINKING=0
 USE_CHEATS=1
 USE_TWEAKS=0
@@ -164,7 +163,6 @@ ifeq ($(platform), unix)
    TARGET := $(TARGET_NAME)_libretro$(PLAT).$(EXT)
    fpic := -fPIC
    SHARED := -shared -Wl,-version-script=$(LIBRETRO_DIR)/link.T -Wl,-no-undefined
-	TILED_RENDERING=1
    LDFLAGS += $(PTHREAD_FLAGS)
 
 # Classic Platforms ####################
@@ -191,7 +189,6 @@ else ifeq ($(platform), classic_armv7_a7)
 	ARCH = arm
 	BUILTIN_GPU = neon
 	USE_DYNAREC = 1
-    TILED_RENDERING=1
     EXT    ?= so
 	ifeq ($(shell echo `$(CC) -dumpversion` "< 4.9" | bc -l), 1)
 	  CFLAGS += -march=armv7-a
@@ -223,7 +220,6 @@ else ifeq ($(platform), classic_armv8_a35)
 	ARCH = arm
 	BUILTIN_GPU = neon
 	USE_DYNAREC = 1
-    TILED_RENDERING=1
     EXT    ?= so
 	CFLAGS += -march=armv8-a
 	LDFLAGS += -static-libgcc -static-libstdc++
@@ -250,7 +246,6 @@ endif
    endif
    fpic += -stdlib=libc++
    SHARED := -dynamiclib
-   TILED_RENDERING=1
 
 # iOS
 else ifneq (,$(findstring ios,$(platform)))
@@ -281,7 +276,6 @@ endif
    CFLAGS   += $(MINVERSION)
    CXXFLAGS += $(MINVERSION)
    LDFLAGS  += $(MINVERSION)
-   TILED_RENDERING=1
 
 else ifeq ($(platform), tvos-arm64)
    EXT    ?= dylib
@@ -293,7 +287,6 @@ ifeq ($(IOSSDK),)
    IOSSDK := $(shell xcodebuild -version -sdk appletvos Path)
 endif
    CFLAGS += -DIOS
-   TILED_RENDERING=1
 
    CC = cc -arch arm64 -isysroot $(IOSSDK)
    CXX = c++ -arch arm64 -isysroot $(IOSSDK)
@@ -312,7 +305,6 @@ THEOS_BUILD_DIR := objs
 include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = $(TARGET_NAME)_libretro_ios
-	TILED_RENDERING=1
 
 # QNX
 else ifeq ($(platform), qnx)
@@ -324,7 +316,6 @@ else ifeq ($(platform), qnx)
 	CXX = QCC -Vgcc_ntoarmv7le_cpp
 	AR = QCC -Vgcc_ntoarmv7le
 	PLATFORM_DEFINES := -D__BLACKBERRY_QNX__ -marm -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp
-	TILED_RENDERING=1
 
 # Lightweight PS3 Homebrew SDK
 else ifneq (,$(filter $(platform), ps3 psl1ght))
@@ -335,7 +326,6 @@ else ifneq (,$(filter $(platform), ps3 psl1ght))
     ENDIANNESS_DEFINES += -DMSB_FIRST -DWORDS_BIGENDIAN=1
     PLATFORM_DEFINES := -D__PS3__ -D__POWERPC__ -D__ppc__ -DUSE_CACHE_PREFETCH -DBRANCHLESS_GBA_GFX -D__LIBRETRO__
     STATIC_LINKING = 1
-    TILED_RENDERING=1 
     ifeq ($(platform), psl1ght)
         PLATFORM_DEFINES += -D__PSL1GHT__
     endif
@@ -351,7 +341,6 @@ else ifeq ($(platform), psp1)
 	CFLAGS += -G0
 	CXXFLAGS += -G0
    STATIC_LINKING = 1
-	TILED_RENDERING=1
 
 # Vita
 else ifeq ($(platform), vita)
@@ -369,7 +358,6 @@ else ifeq ($(platform), vita)
 	CXXFLAGS += $(__FLAGS)
 	CXXFLAGS += -fno-exceptions -fno-rtti 
    STATIC_LINKING = 1
-	TILED_RENDERING=1
 	USE_CHEATS=0 #for performance boost.
 	USE_TWEAKS=1
 	USE_THREADED_RENDERER=1
@@ -387,7 +375,6 @@ else ifeq ($(platform), xenon)
    ENDIANNESS_DEFINES += -DMSB_FIRST
    PLATFORM_DEFINES := -D__LIBXENON__ -D__POWERPC__ -D__ppc__
    STATIC_LINKING = 1
-	TILED_RENDERING=1
 
 # Nintendo Game Cube
 else ifeq ($(platform), ngc)
@@ -400,7 +387,6 @@ else ifeq ($(platform), ngc)
    PLATFORM_DEFINES += -DGEKKO -DHW_DOL -mrvl -mcpu=750 -meabi -mhard-float -D__ppc__
    PLATFORM_DEFINES += -U__INT32_TYPE__ -U __UINT32_TYPE__ -D__INT32_TYPE__=int
    STATIC_LINKING = 1
-	TILED_RENDERING=1
 	LOAD_FROM_MEMORY = 0
 
 # Nintendo Wii
@@ -414,7 +400,6 @@ else ifeq ($(platform), wii)
    PLATFORM_DEFINES += -DGEKKO -DHW_RVL -mrvl -mcpu=750 -meabi -mhard-float -D__ppc__
    PLATFORM_DEFINES += -U__INT32_TYPE__ -U __UINT32_TYPE__ -D__INT32_TYPE__=int
    STATIC_LINKING = 1
-	TILED_RENDERING=1
 	LOAD_FROM_MEMORY = 0
 
 # Nintendo WiiU
@@ -428,7 +413,6 @@ else ifeq ($(platform), wiiu)
    PLATFORM_DEFINES += -DGEKKO -DWIIU -DHW_RVL -mcpu=750 -meabi -mhard-float -D__ppc__
    PLATFORM_DEFINES += -ffunction-sections -fdata-sections -D__wiiu__ -D__wut__
    STATIC_LINKING = 1
-   TILED_RENDERING=1
 
 # Nintendo Switch (libnx)
 else ifeq ($(platform), libnx)
@@ -450,12 +434,10 @@ else ifeq ($(platform), switch)
 	TARGET := $(TARGET_NAME)_libretro_$(platform).$(EXT)
 	include $(LIBTRANSISTOR_HOME)/libtransistor.mk
 	STATIC_LINKING=1
-	TILED_RENDERING=1
 
 else ifneq (,$(findstring armv,$(platform)))
    TARGET := $(TARGET_NAME)_libretro.so
    SHARED := -shared -Wl,--no-undefined
-	TILED_RENDERING=1
    fpic := -fPIC
 ifneq (,$(findstring cortexa8,$(platform)))
    PLATFORM_DEFINES += -marm -mcpu=cortex-a8
@@ -494,7 +476,6 @@ PATH := $(call unixcygpath,$(XDK)/xbox/bin/vc71):$(PATH)
 PSS_STYLE :=2
 CFLAGS   += -D_XBOX -D_XBOX1
 CXXFLAGS += -D_XBOX -D_XBOX1
-TILED_RENDERING=1
 STATIC_LINKING=1
 HAS_GCC := 0
 # Windows MSVC 2010 Xbox 360
@@ -508,7 +489,6 @@ LD   = "$(MSVCBINDIRPREFIX)/lib.exe"
 export INCLUDE := $(XEDK)/include/xbox
 export LIB := $(XEDK)/lib/xbox
 PSS_STYLE :=2
-TILED_RENDERING=1
 ENDIANNESS_DEFINES += -DMSB_FIRST
 CFLAGS   += -D_XBOX -D_XBOX360
 CXXFLAGS += -D_XBOX -D_XBOX360
@@ -543,7 +523,6 @@ else
    CC ?= gcc
    CXX ?= g++
    SHARED := -shared -static-libgcc -static-libstdc++ -Wl,-no-undefined -Wl,-version-script=$(LIBRETRO_DIR)/link.T
-	TILED_RENDERING=1
 endif
 
 ifeq ($(STATIC_LINKING),1)

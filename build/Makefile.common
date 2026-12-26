@@ -54,10 +54,6 @@ ifeq ($(USE_FRAME_SKIP), 1)
 COREDEFINES += -DUSE_FRAME_SKIP
 endif
 
-ifeq ($(TILED_RENDERING), 1)
-COREDEFINES += -DTILED_RENDERING
-endif
-
 SOURCES_CXX :=
 SOURCES_C   := \
 	$(CORE_DIR)/src/sound.c \
