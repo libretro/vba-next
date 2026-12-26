@@ -718,7 +718,6 @@ do { \
 #define DATATICKS_ACCESS_32BIT(address)  (memoryWait32[(address >> 24) & 15])
 #define DATATICKS_ACCESS_32BIT_SEQ(address) (memoryWaitSeq32[(address >> 24) & 15])
 #define DATATICKS_ACCESS_16BIT(address) (memoryWait[(address >> 24) & 15])
-#define DATATICKS_ACCESS_16BIT_SEQ(address) (memoryWaitSeq[(address >> 24) & 15])
 
 /* Waitstates when executing opcode. bus.codeRegion is where the program is: it
  * changes only when the pipeline is flushed. */
@@ -3599,6 +3598,345 @@ static  void arm121(uint32_t opcode)
 		armUnknownInsn(opcode);
 }
 
+/* Portable count-trailing-zeros for a uint32_t. Each LDM/STM iterates over
+ * the set bits of the register list (16-bit field in the opcode), pulling
+ * the lowest set bit each step.  list is never zero at the call site (the
+ * while-loop guards it), so the undefined-for-zero case can't arise. */
+#if defined(__GNUC__) || defined(__clang__)
+#define CTZ_U32(x) __builtin_ctz((unsigned int)(x))
+#elif defined(_MSC_VER)
+#include <intrin.h>
+#pragma intrinsic(_BitScanForward)
+static INLINE int _ctz_u32_msvc(uint32_t x)
+{
+    unsigned long idx;
+    _BitScanForward(&idx, x);
+    return (int)idx;
+}
+#define CTZ_U32(x) _ctz_u32_msvc((uint32_t)(x))
+#else
+static INLINE int _ctz_u32_fallback(uint32_t x)
+{
+    int n = 0;
+    while (!(x & 1u)) { x >>= 1; n++; }
+    return n;
+}
+#define CTZ_U32(x) _ctz_u32_fallback((uint32_t)(x))
+#endif
+
+/* Memory access of instructions ////////////////////////////////////////// */
+
+/* All of these set clockTicks to the time of the whole instruction, so that
+ * nothing is left to do after them. Aligned accesses to memory that is only that
+ * (these regions of 16 MB) are done here, and the others by the slow ones. */
+#define PLAIN_READS    0x1FAC   /* RAM, palette, OAM and ROM but the end */
+#define PLAIN_WRITES   0x00AC   /* RAM, palette and OAM */
+#define PLAIN_WRITES8  0x000C   /* RAM */
+#define IS_PLAIN(region, regions) ((region) < 16 && (((regions) >> (region)) & 1))
+
+#define LOAD_32  0
+#define LOAD_U16 1
+#define LOAD_U8  2
+#define LOAD_S16 3
+#define LOAD_S8  4
+
+/* The time to access data in plain memory, and to fetch the next instruction.
+ * The prefetch buffer gets instructions while the ROM is not used for data, if
+ * it was empty. */
+static FORCE_INLINE int plainTicks(uint32_t region, int wait, uint8_t bit32)
+{
+	const uint32_t code = bus.codeRegion;
+
+	if (CODE_IN_ROM(code) && region < 8)
+	{
+		if (bus.busPrefetchCount == 0 && bus.busPrefetchEnable)
+			bus.busPrefetchCount = (1u << (wait ? wait : 1)) - 1;
+		return wait + codeTicksAccess(bit32);
+	}
+	bus.busPrefetchCount = 0;
+	return wait + (bit32 ? memoryWait32[code] : memoryWait[code]);
+}
+
+static uint32_t loadSlow(uint32_t address, int kind)
+{
+	switch (kind)
+	{
+		case LOAD_32:
+			return CPUReadMemory(address);
+		case LOAD_U16:
+			return CPUReadHalfWord(address);
+		case LOAD_U8:
+			return CPUReadByte(address);
+		case LOAD_S16:
+			return (uint32_t)(int16_t)CPUReadHalfWordSigned(address);
+		default:
+			return (uint32_t)(int8_t)CPUReadByte(address);
+	}
+}
+
+static void memoryLoadSlow(uint32_t address, uint32_t *dest, int kind, int bit32)
+{
+	int wait;
+
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+	*dest = loadSlow(address, kind);
+	wait = (kind == LOAD_32) ? DATATICKS_ACCESS_32BIT(address) :
+		DATATICKS_ACCESS_16BIT(address);
+	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
+	clockTicks = 3 + wait + codeTicksAccess(bit32);
+}
+
+static FORCE_INLINE void memoryLoad(uint32_t address, uint32_t *dest,
+	const int kind, const int bit32)
+{
+	const uint32_t region = address >> 24;
+	const uint32_t align = (kind == LOAD_32) ? 3 :
+		(kind == LOAD_U16 || kind == LOAD_S16) ? 1 : 0;
+	const uint8_t *data;
+
+	/* The clock of cartridges is read as halfwords in ROM */
+	if (!IS_PLAIN(region, PLAIN_READS) || (address & align) ||
+		(align == 1 && address - 0x080000C4 <= 4))
+	{
+		memoryLoadSlow(address, dest, kind, bit32);
+		return;
+	}
+
+	data = &map[region].address[address & map[region].mask];
+	switch (kind)
+	{
+		case LOAD_32:
+			*dest = READ32LE((const uint32_t *)data);
+			break;
+		case LOAD_U16:
+			*dest = READ16LE((const uint16_t *)data);
+			break;
+		case LOAD_U8:
+			*dest = *data;
+			break;
+		case LOAD_S16:
+			*dest = (uint32_t)(int16_t)READ16LE((const uint16_t *)data);
+			break;
+		default:
+			*dest = (uint32_t)(int8_t)*data;
+			break;
+	}
+	clockTicks = 3 + plainTicks(region,
+		kind == LOAD_32 ? memoryWait32[region] : memoryWait[region], bit32);
+}
+
+static void memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32)
+{
+	int wait;
+
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+	if (size == 32)
+		CPUWriteMemory(address, value);
+	else if (size == 16)
+		CPUWriteHalfWord(address, value & 0xFFFF);
+	else
+		CPUWriteByte(address, value & 0xFF);
+	wait = (size == 32) ? DATATICKS_ACCESS_32BIT(address) :
+		DATATICKS_ACCESS_16BIT(address);
+	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
+	clockTicks = 2 + wait + codeTicksAccess(bit32);
+}
+
+static FORCE_INLINE void memoryStore(uint32_t address, uint32_t value,
+	const int size, const int bit32)
+{
+	const uint32_t region = address >> 24;
+	uint8_t *data;
+
+	if (!IS_PLAIN(region, size == 8 ? PLAIN_WRITES8 : PLAIN_WRITES))
+	{
+		memoryStoreSlow(address, value, size, bit32);
+		return;
+	}
+
+	data = &map[region].address[address & map[region].mask & ~(size / 8 - 1)];
+	if (size == 32)
+		WRITE32LE((uint32_t *)data, value);
+	else if (size == 16)
+		WRITE16LE((uint16_t *)data, value);
+	else
+		*data = value;
+	clockTicks = 2 + plainTicks(region,
+		size == 32 ? memoryWait32[region] : memoryWait[region], bit32);
+}
+
+#define MEMORY_LOAD(name, kind) \
+static void arm##name(uint32_t address, uint32_t *dest) \
+{ \
+	memoryLoad(address, dest, kind, BITS_32); \
+} \
+static void thumb##name(uint32_t address, uint32_t *dest) \
+{ \
+	memoryLoad(address, dest, kind, BITS_16); \
+}
+
+#define MEMORY_STORE(name, size) \
+static void arm##name(uint32_t address, uint32_t value) \
+{ \
+	memoryStore(address, value, size, BITS_32); \
+} \
+static void thumb##name(uint32_t address, uint32_t value) \
+{ \
+	memoryStore(address, value, size, BITS_16); \
+}
+
+MEMORY_LOAD(Load32, LOAD_32)
+MEMORY_LOAD(LoadU16, LOAD_U16)
+MEMORY_LOAD(LoadU8, LOAD_U8)
+MEMORY_LOAD(LoadS16, LOAD_S16)
+MEMORY_LOAD(LoadS8, LOAD_S8)
+MEMORY_STORE(Store32, 32)
+MEMORY_STORE(Store16, 16)
+MEMORY_STORE(Store8, 8)
+
+static FORCE_INLINE void armLoad(uint32_t address, uint32_t *dest, const int kind)
+{
+	switch (kind)
+	{
+		case LOAD_32:
+			armLoad32(address, dest);
+			break;
+		case LOAD_U16:
+			armLoadU16(address, dest);
+			break;
+		case LOAD_U8:
+			armLoadU8(address, dest);
+			break;
+		case LOAD_S16:
+			armLoadS16(address, dest);
+			break;
+		default:
+			armLoadS8(address, dest);
+			break;
+	}
+}
+
+/* A load into PC, which is a jump */
+static void armLoadPC(uint32_t address, int kind)
+{
+	int wait;
+
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+	bus.reg[15].I = loadSlow(address, kind) & 0xFFFFFFFC;
+	bus.armNextPC = bus.reg[15].I;
+	bus.reg[15].I += 4;
+	ARM_PREFETCH;
+	wait = DATATICKS_ACCESS_32BIT_SEQ(address);
+	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
+	clockTicks = 2 + (wait << 1);
+	wait = (kind == LOAD_32) ? DATATICKS_ACCESS_32BIT(address) :
+		DATATICKS_ACCESS_16BIT(address);
+	DATATICKS_ACCESS_BUS_PREFETCH(address, wait);
+	clockTicks += 3 + wait + codeTicksAccess(BITS_32);
+}
+
+/* Several registers: the first access is not sequential. These set clockTicks to
+ * the time of the data only. */
+#define BLOCK_TICKS(address) \
+	do { \
+		const int wait = first ? DATATICKS_ACCESS_32BIT(address) : \
+			DATATICKS_ACCESS_32BIT_SEQ(address); \
+		DATATICKS_ACCESS_BUS_PREFETCH(address, wait); \
+		clockTicks += 1 + wait; \
+		first = false; \
+	} while (0)
+
+/* The same for all of them in plain memory */
+static INLINE void plainBlockTicks(uint32_t region, int count)
+{
+	const int wait = memoryWait32[region];
+	const int wait_seq = memoryWaitSeq32[region];
+
+	clockTicks = count + wait + (count - 1) * wait_seq;
+	if (region >= 8)
+		bus.busPrefetchCount = 0;
+	else if (bus.busPrefetchCount == 0 && bus.busPrefetchEnable)
+	{
+		const int fetched = (wait ? wait : 1) + (count - 1) * (wait_seq ? wait_seq : 1);
+		bus.busPrefetchCount = (fetched < 32) ? (1u << fetched) - 1 : 0xFFFFFFFF;
+	}
+}
+
+#define LIST_COUNT(list) (cpuBitsSet[(list) & 255] + cpuBitsSet[((list) >> 8) & 255])
+
+/* Whether a block is in one region of plain memory */
+#define IS_PLAIN_BLOCK(address, regions) \
+	(IS_PLAIN((address) >> 24, regions) && \
+	 (((address) + 60) >> 24) == ((address) >> 24))
+
+static void blockLoad(uint32_t list, uint32_t address)
+{
+	if (list && IS_PLAIN_BLOCK(address, PLAIN_READS))
+	{
+		const uint32_t region = address >> 24;
+		const uint8_t *data = map[region].address;
+		const uint32_t mask = map[region].mask;
+		const int count = LIST_COUNT(list);
+
+		do
+		{
+			bus.reg[CTZ_U32(list)].I =
+				READ32LE((const uint32_t *)&data[address & mask]);
+			address += 4;
+			list &= list - 1;
+		} while (list);
+		plainBlockTicks(region, count);
+	}
+	else
+	{
+		bool first = true;
+
+		bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+		for (; list; list &= list - 1, address += 4)
+		{
+			bus.reg[CTZ_U32(list)].I = CPUReadMemory(address);
+			BLOCK_TICKS(address);
+		}
+	}
+}
+
+/* The base register is written after the first store, so it is stored as it was
+ * only if it is the first one. */
+static void blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t end)
+{
+	if (list && IS_PLAIN_BLOCK(address, PLAIN_WRITES))
+	{
+		const uint32_t region = address >> 24;
+		uint8_t *data = map[region].address;
+		const uint32_t mask = map[region].mask;
+		const int count = LIST_COUNT(list);
+
+		WRITE32LE((uint32_t *)&data[address & mask],
+			(list == 0x8000) ? bus.reg[15].I + 4 : bus.reg[CTZ_U32(list)].I);
+		*base = end;
+		for (list &= list - 1; list; list &= list - 1)
+		{
+			address += 4;
+			WRITE32LE((uint32_t *)&data[address & mask],
+				(list == 0x8000) ? bus.reg[15].I + 4 : bus.reg[CTZ_U32(list)].I);
+		}
+		plainBlockTicks(region, count);
+	}
+	else
+	{
+		bool first = true;
+
+		bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+		for (; list; list &= list - 1, address += 4)
+		{
+			CPUWriteMemory(address,
+				(list == 0x8000) ? bus.reg[15].I + 4 : bus.reg[CTZ_U32(list)].I);
+			BLOCK_TICKS(address);
+			*base = end;
+		}
+	}
+}
+
 /* Load/store ///////////////////////////////////////////////////////////// */
 
 #define OFFSET_IMM \
@@ -3633,14 +3971,14 @@ static  void arm121(uint32_t opcode)
 #define ADDRESS_PREDEC (bus.reg[base].I - offset)
 #define ADDRESS_PREINC (bus.reg[base].I + offset)
 
-#define OP_STR    CPUWriteMemory(address, bus.reg[dest].I)
-#define OP_STRH   CPUWriteHalfWord(address, bus.reg[dest].I & 0xFFFF)
-#define OP_STRB   CPUWriteByte(address, bus.reg[dest].I & 0xFF)
-#define OP_LDR    bus.reg[dest].I = CPUReadMemory(address)
-#define OP_LDRH   bus.reg[dest].I = CPUReadHalfWord(address)
-#define OP_LDRB   bus.reg[dest].I = CPUReadByte(address)
-#define OP_LDRSH  bus.reg[dest].I = (int16_t)CPUReadHalfWordSigned(address)
-#define OP_LDRSB  bus.reg[dest].I = (int8_t)CPUReadByte(address)
+#define OP_STR    armStore32
+#define OP_STRH   armStore16
+#define OP_STRB   armStore8
+#define OP_LDR    LOAD_32
+#define OP_LDRH   LOAD_U16
+#define OP_LDRB   LOAD_U8
+#define OP_LDRSH  LOAD_S16
+#define OP_LDRSB  LOAD_S8
 
 #define WRITEBACK_NONE     /*nothing*/
 #define WRITEBACK_PRE      bus.reg[base].I = address
@@ -3650,1201 +3988,572 @@ static  void arm121(uint32_t opcode)
 #define LDRSTR_INIT(CALC_OFFSET, CALC_ADDRESS) \
     int dest = (opcode >> 12) & 15;                     \
     int base = (opcode >> 16) & 15;                     \
-    int dataticks_value;                                \
     int shift;                                          \
     uint32_t offset;                                    \
     uint32_t address;                                   \
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;                \
     CALC_OFFSET;                                        \
     address = CALC_ADDRESS;
 
-#define STR(CALC_OFFSET, CALC_ADDRESS, STORE_DATA, WRITEBACK1, WRITEBACK2, SIZE) \
+#define STR(CALC_OFFSET, CALC_ADDRESS, STORE, WRITEBACK1, WRITEBACK2) \
+    uint32_t value;                                     \
     LDRSTR_INIT(CALC_OFFSET, CALC_ADDRESS);             \
     WRITEBACK1;                                         \
-    STORE_DATA;                                         \
+    value = bus.reg[dest].I;                            \
     WRITEBACK2;                                         \
-    if(SIZE == 32) \
-       dataticks_value = DATATICKS_ACCESS_32BIT(address);	\
-    else \
-       dataticks_value = DATATICKS_ACCESS_16BIT(address); \
-    DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-    clockTicks = 2 + dataticks_value + codeTicksAccess(BITS_32);
+    STORE(address, value);
 
-#define LDR(CALC_OFFSET, CALC_ADDRESS, LOAD_DATA, WRITEBACK, SIZE) \
+/* A load into the base register replaces what is written back */
+#define LDR(CALC_OFFSET, CALC_ADDRESS, KIND, WRITEBACK) \
     LDRSTR_INIT(CALC_OFFSET, CALC_ADDRESS);             \
-    LOAD_DATA;                                          \
-    if (dest != base)                                   \
-    {                                                   \
-        WRITEBACK;                                      \
-    }                                                   \
-    clockTicks = 0;                                     \
-    if (dest == 15) {                                   \
-        bus.reg[15].I &= 0xFFFFFFFC;                        \
-        bus.armNextPC = bus.reg[15].I;                          \
-        bus.reg[15].I += 4;                                 \
-        ARM_PREFETCH;                                   \
-	dataticks_value = DATATICKS_ACCESS_32BIT_SEQ(address); \
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-        clockTicks += 2 + (dataticks_value << 1);\
-    }                                                   \
-    if(SIZE == 32)					\
-    dataticks_value = DATATICKS_ACCESS_32BIT(address); \
-    else \
-    dataticks_value = DATATICKS_ACCESS_16BIT(address); \
-    DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-    clockTicks += 3 + dataticks_value + codeTicksAccess(BITS_32);
-#define STR_POSTDEC(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTDEC, SIZE)
-#define STR_POSTINC(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTINC, SIZE)
-#define STR_PREDEC(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_PREDEC, STORE_DATA, WRITEBACK_NONE, WRITEBACK_NONE, SIZE)
-#define STR_PREDEC_WB(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_PREDEC, STORE_DATA, WRITEBACK_PRE, WRITEBACK_NONE, SIZE)
-#define STR_PREINC(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_PREINC, STORE_DATA, WRITEBACK_NONE, WRITEBACK_NONE, SIZE)
-#define STR_PREINC_WB(CALC_OFFSET, STORE_DATA, SIZE) \
-  STR(CALC_OFFSET, ADDRESS_PREINC, STORE_DATA, WRITEBACK_PRE, WRITEBACK_NONE, SIZE)
-#define LDR_POSTDEC(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_POST, LOAD_DATA, WRITEBACK_POSTDEC, SIZE)
-#define LDR_POSTINC(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_POST, LOAD_DATA, WRITEBACK_POSTINC, SIZE)
-#define LDR_PREDEC(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_PREDEC, LOAD_DATA, WRITEBACK_NONE, SIZE)
-#define LDR_PREDEC_WB(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_PREDEC, LOAD_DATA, WRITEBACK_PRE, SIZE)
-#define LDR_PREINC(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_PREINC, LOAD_DATA, WRITEBACK_NONE, SIZE)
-#define LDR_PREINC_WB(CALC_OFFSET, LOAD_DATA, SIZE) \
-  LDR(CALC_OFFSET, ADDRESS_PREINC, LOAD_DATA, WRITEBACK_PRE, SIZE)
+    WRITEBACK;                                          \
+    if (dest == 15)                                     \
+        armLoadPC(address, KIND);                       \
+    else                                                \
+        armLoad(address, &bus.reg[dest].I, KIND);
+#define STR_POSTDEC(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTDEC)
+#define STR_POSTINC(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTINC)
+#define STR_PREDEC(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_PREDEC, STORE_DATA, WRITEBACK_NONE, WRITEBACK_NONE)
+#define STR_PREDEC_WB(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_PREDEC, STORE_DATA, WRITEBACK_PRE, WRITEBACK_NONE)
+#define STR_PREINC(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_PREINC, STORE_DATA, WRITEBACK_NONE, WRITEBACK_NONE)
+#define STR_PREINC_WB(CALC_OFFSET, STORE_DATA) \
+  STR(CALC_OFFSET, ADDRESS_PREINC, STORE_DATA, WRITEBACK_PRE, WRITEBACK_NONE)
+#define LDR_POSTDEC(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_POST, LOAD_DATA, WRITEBACK_POSTDEC)
+#define LDR_POSTINC(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_POST, LOAD_DATA, WRITEBACK_POSTINC)
+#define LDR_PREDEC(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_PREDEC, LOAD_DATA, WRITEBACK_NONE)
+#define LDR_PREDEC_WB(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_PREDEC, LOAD_DATA, WRITEBACK_PRE)
+#define LDR_PREINC(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_PREINC, LOAD_DATA, WRITEBACK_NONE)
+#define LDR_PREINC_WB(CALC_OFFSET, LOAD_DATA) \
+  LDR(CALC_OFFSET, ADDRESS_PREINC, LOAD_DATA, WRITEBACK_PRE)
 
 /* STRH Rd, [Rn], -Rm */
-static  void arm00B(uint32_t opcode) { STR_POSTDEC(OFFSET_REG, OP_STRH, 16); }
+static  void arm00B(uint32_t opcode) { STR_POSTDEC(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn], #-offset */
-static  void arm04B(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm04B(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM8, OP_STRH); }
 /* STRH Rd, [Rn], Rm */
-static  void arm08B(uint32_t opcode) { STR_POSTINC(OFFSET_REG, OP_STRH, 16); }
+static  void arm08B(uint32_t opcode) { STR_POSTINC(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn], #offset */
-static  void arm0CB(uint32_t opcode) { STR_POSTINC(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm0CB(uint32_t opcode) { STR_POSTINC(OFFSET_IMM8, OP_STRH); }
 /* STRH Rd, [Rn, -Rm] */
-static  void arm10B(uint32_t opcode) { STR_PREDEC(OFFSET_REG, OP_STRH, 16); }
+static  void arm10B(uint32_t opcode) { STR_PREDEC(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn, -Rm]! */
-static  void arm12B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_REG, OP_STRH, 16); }
+static  void arm12B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn, -#offset] */
-static  void arm14B(uint32_t opcode) { STR_PREDEC(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm14B(uint32_t opcode) { STR_PREDEC(OFFSET_IMM8, OP_STRH); }
 /* STRH Rd, [Rn, -#offset]! */
-static  void arm16B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm16B(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM8, OP_STRH); }
 /* STRH Rd, [Rn, Rm] */
-static  void arm18B(uint32_t opcode) { STR_PREINC(OFFSET_REG, OP_STRH, 16); }
+static  void arm18B(uint32_t opcode) { STR_PREINC(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn, Rm]! */
-static  void arm1AB(uint32_t opcode) { STR_PREINC_WB(OFFSET_REG, OP_STRH, 16); }
+static  void arm1AB(uint32_t opcode) { STR_PREINC_WB(OFFSET_REG, OP_STRH); }
 /* STRH Rd, [Rn, #offset] */
-static  void arm1CB(uint32_t opcode) { STR_PREINC(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm1CB(uint32_t opcode) { STR_PREINC(OFFSET_IMM8, OP_STRH); }
 /* STRH Rd, [Rn, #offset]! */
-static  void arm1EB(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM8, OP_STRH, 16); }
+static  void arm1EB(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM8, OP_STRH); }
 
 /* LDRH Rd, [Rn], -Rm */
-static  void arm01B(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRH, 16); }
+static  void arm01B(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn], #-offset */
-static  void arm05B(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm05B(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRH); }
 /* LDRH Rd, [Rn], Rm */
-static  void arm09B(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRH, 16); }
+static  void arm09B(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn], #offset */
-static  void arm0DB(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm0DB(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRH); }
 /* LDRH Rd, [Rn, -Rm] */
-static  void arm11B(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRH, 16); }
+static  void arm11B(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn, -Rm]! */
-static  void arm13B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRH, 16); }
+static  void arm13B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn, -#offset] */
-static  void arm15B(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm15B(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRH); }
 /* LDRH Rd, [Rn, -#offset]! */
-static  void arm17B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm17B(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRH); }
 /* LDRH Rd, [Rn, Rm] */
-static  void arm19B(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRH, 16); }
+static  void arm19B(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn, Rm]! */
-static  void arm1BB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRH, 16); }
+static  void arm1BB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRH); }
 /* LDRH Rd, [Rn, #offset] */
-static  void arm1DB(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm1DB(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRH); }
 /* LDRH Rd, [Rn, #offset]! */
-static  void arm1FB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRH, 16); }
+static  void arm1FB(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRH); }
 
 /* LDRSB Rd, [Rn], -Rm */
-static  void arm01D(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm01D(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn], #-offset */
-static  void arm05D(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm05D(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSB); }
 /* LDRSB Rd, [Rn], Rm */
-static  void arm09D(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm09D(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn], #offset */
-static  void arm0DD(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm0DD(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSB); }
 /* LDRSB Rd, [Rn, -Rm] */
-static  void arm11D(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm11D(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn, -Rm]! */
-static  void arm13D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm13D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn, -#offset] */
-static  void arm15D(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm15D(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSB); }
 /* LDRSB Rd, [Rn, -#offset]! */
-static  void arm17D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm17D(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSB); }
 /* LDRSB Rd, [Rn, Rm] */
-static  void arm19D(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm19D(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn, Rm]! */
-static  void arm1BD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSB, 16); }
+static  void arm1BD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSB); }
 /* LDRSB Rd, [Rn, #offset] */
-static  void arm1DD(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm1DD(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSB); }
 /* LDRSB Rd, [Rn, #offset]! */
-static  void arm1FD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSB, 16); }
+static  void arm1FD(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSB); }
 
 /* LDRSH Rd, [Rn], -Rm */
-static  void arm01F(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm01F(uint32_t opcode) { LDR_POSTDEC(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn], #-offset */
-static  void arm05F(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm05F(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM8, OP_LDRSH); }
 /* LDRSH Rd, [Rn], Rm */
-static  void arm09F(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm09F(uint32_t opcode) { LDR_POSTINC(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn], #offset */
-static  void arm0DF(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm0DF(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM8, OP_LDRSH); }
 /* LDRSH Rd, [Rn, -Rm] */
-static  void arm11F(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm11F(uint32_t opcode) { LDR_PREDEC(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn, -Rm]! */
-static  void arm13F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm13F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn, -#offset] */
-static  void arm15F(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm15F(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM8, OP_LDRSH); }
 /* LDRSH Rd, [Rn, -#offset]! */
-static  void arm17F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm17F(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM8, OP_LDRSH); }
 /* LDRSH Rd, [Rn, Rm] */
-static  void arm19F(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm19F(uint32_t opcode) { LDR_PREINC(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn, Rm]! */
-static  void arm1BF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSH, 16); }
+static  void arm1BF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_REG, OP_LDRSH); }
 /* LDRSH Rd, [Rn, #offset] */
-static  void arm1DF(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm1DF(uint32_t opcode) { LDR_PREINC(OFFSET_IMM8, OP_LDRSH); }
 /* LDRSH Rd, [Rn, #offset]! */
-static  void arm1FF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSH, 16); }
+static  void arm1FF(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM8, OP_LDRSH); }
 
 /* STR[T] Rd, [Rn], -# */
 /* Note: STR and STRT do the same thing on the GBA (likewise for LDR/LDRT etc) */
-static  void arm400(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STR, 32); }
+static  void arm400(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STR); }
 /* LDR[T] Rd, [Rn], -# */
-static  void arm410(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDR, 32); }
+static  void arm410(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDR); }
 /* STRB[T] Rd, [Rn], -# */
-static  void arm440(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STRB, 16); }
+static  void arm440(uint32_t opcode) { STR_POSTDEC(OFFSET_IMM, OP_STRB); }
 /* LDRB[T] Rd, [Rn], -# */
-static  void arm450(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm450(uint32_t opcode) { LDR_POSTDEC(OFFSET_IMM, OP_LDRB); }
 /* STR[T] Rd, [Rn], # */
-static  void arm480(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STR, 32); }
+static  void arm480(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STR); }
 /* LDR Rd, [Rn], # */
-static  void arm490(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDR, 32); }
+static  void arm490(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDR); }
 /* STRB[T] Rd, [Rn], # */
-static  void arm4C0(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STRB, 16); }
+static  void arm4C0(uint32_t opcode) { STR_POSTINC(OFFSET_IMM, OP_STRB); }
 /* LDRB[T] Rd, [Rn], # */
-static  void arm4D0(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm4D0(uint32_t opcode) { LDR_POSTINC(OFFSET_IMM, OP_LDRB); }
 /* STR Rd, [Rn, -#] */
-static  void arm500(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STR, 32); }
+static  void arm500(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STR); }
 /* LDR Rd, [Rn, -#] */
-static  void arm510(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDR, 32); }
+static  void arm510(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDR); }
 /* STR Rd, [Rn, -#]! */
-static  void arm520(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STR, 32); }
+static  void arm520(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STR); }
 /* LDR Rd, [Rn, -#]! */
-static  void arm530(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDR, 32); }
+static  void arm530(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDR); }
 /* STRB Rd, [Rn, -#] */
-static  void arm540(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STRB, 16); }
+static  void arm540(uint32_t opcode) { STR_PREDEC(OFFSET_IMM, OP_STRB); }
 /* LDRB Rd, [Rn, -#] */
-static  void arm550(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm550(uint32_t opcode) { LDR_PREDEC(OFFSET_IMM, OP_LDRB); }
 /* STRB Rd, [Rn, -#]! */
-static  void arm560(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STRB, 16); }
+static  void arm560(uint32_t opcode) { STR_PREDEC_WB(OFFSET_IMM, OP_STRB); }
 /* LDRB Rd, [Rn, -#]! */
-static  void arm570(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm570(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_IMM, OP_LDRB); }
 /* STR Rd, [Rn, #] */
-static  void arm580(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STR, 32); }
+static  void arm580(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STR); }
 /* LDR Rd, [Rn, #] */
-static  void arm590(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDR, 32); }
+static  void arm590(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDR); }
 /* STR Rd, [Rn, #]! */
-static  void arm5A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STR, 32); }
+static  void arm5A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STR); }
 /* LDR Rd, [Rn, #]! */
-static  void arm5B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDR, 32); }
+static  void arm5B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDR); }
 /* STRB Rd, [Rn, #] */
-static  void arm5C0(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STRB, 16); }
+static  void arm5C0(uint32_t opcode) { STR_PREINC(OFFSET_IMM, OP_STRB); }
 /* LDRB Rd, [Rn, #] */
-static  void arm5D0(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm5D0(uint32_t opcode) { LDR_PREINC(OFFSET_IMM, OP_LDRB); }
 /* STRB Rd, [Rn, #]! */
-static  void arm5E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STRB, 16); }
+static  void arm5E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_IMM, OP_STRB); }
 /* LDRB Rd, [Rn, #]! */
-static  void arm5F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDRB, 16); }
+static  void arm5F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_IMM, OP_LDRB); }
 
 /* STR[T] Rd, [Rn], -Rm, LSL # */
-static  void arm600(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STR, 32); }
+static  void arm600(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STR); }
 /* STR[T] Rd, [Rn], -Rm, LSR # */
-static  void arm602(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STR, 32); }
+static  void arm602(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STR); }
 /* STR[T] Rd, [Rn], -Rm, ASR # */
-static  void arm604(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STR, 32); }
+static  void arm604(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STR); }
 /* STR[T] Rd, [Rn], -Rm, ROR # */
-static  void arm606(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STR, 32); }
+static  void arm606(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STR); }
 /* LDR[T] Rd, [Rn], -Rm, LSL # */
-static  void arm610(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDR, 32); }
+static  void arm610(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDR); }
 /* LDR[T] Rd, [Rn], -Rm, LSR # */
-static  void arm612(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDR, 32); }
+static  void arm612(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDR); }
 /* LDR[T] Rd, [Rn], -Rm, ASR # */
-static  void arm614(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDR, 32); }
+static  void arm614(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDR); }
 /* LDR[T] Rd, [Rn], -Rm, ROR # */
-static  void arm616(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDR, 32); }
+static  void arm616(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDR); }
 /* STRB[T] Rd, [Rn], -Rm, LSL # */
-static  void arm640(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STRB, 16); }
+static  void arm640(uint32_t opcode) { STR_POSTDEC(OFFSET_LSL, OP_STRB); }
 /* STRB[T] Rd, [Rn], -Rm, LSR # */
-static  void arm642(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STRB, 16); }
+static  void arm642(uint32_t opcode) { STR_POSTDEC(OFFSET_LSR, OP_STRB); }
 /* STRB[T] Rd, [Rn], -Rm, ASR # */
-static  void arm644(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STRB, 16); }
+static  void arm644(uint32_t opcode) { STR_POSTDEC(OFFSET_ASR, OP_STRB); }
 /* STRB[T] Rd, [Rn], -Rm, ROR # */
-static  void arm646(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STRB, 16); }
+static  void arm646(uint32_t opcode) { STR_POSTDEC(OFFSET_ROR, OP_STRB); }
 /* LDRB[T] Rd, [Rn], -Rm, LSL # */
-static  void arm650(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm650(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSL, OP_LDRB); }
 /* LDRB[T] Rd, [Rn], -Rm, LSR # */
-static  void arm652(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm652(uint32_t opcode) { LDR_POSTDEC(OFFSET_LSR, OP_LDRB); }
 /* LDRB[T] Rd, [Rn], -Rm, ASR # */
-static  void arm654(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm654(uint32_t opcode) { LDR_POSTDEC(OFFSET_ASR, OP_LDRB); }
 /* LDRB Rd, [Rn], -Rm, ROR # */
-static  void arm656(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm656(uint32_t opcode) { LDR_POSTDEC(OFFSET_ROR, OP_LDRB); }
 /* STR[T] Rd, [Rn], Rm, LSL # */
-static  void arm680(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STR, 32); }
+static  void arm680(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STR); }
 /* STR[T] Rd, [Rn], Rm, LSR # */
-static  void arm682(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STR, 32); }
+static  void arm682(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STR); }
 /* STR[T] Rd, [Rn], Rm, ASR # */
-static  void arm684(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STR, 32); }
+static  void arm684(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STR); }
 /* STR[T] Rd, [Rn], Rm, ROR # */
-static  void arm686(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STR, 32); }
+static  void arm686(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STR); }
 /* LDR[T] Rd, [Rn], Rm, LSL # */
-static  void arm690(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDR, 32); }
+static  void arm690(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDR); }
 /* LDR[T] Rd, [Rn], Rm, LSR # */
-static  void arm692(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDR, 32); }
+static  void arm692(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDR); }
 /* LDR[T] Rd, [Rn], Rm, ASR # */
-static  void arm694(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDR, 32); }
+static  void arm694(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDR); }
 /* LDR[T] Rd, [Rn], Rm, ROR # */
-static  void arm696(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDR, 32); }
+static  void arm696(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDR); }
 /* STRB[T] Rd, [Rn], Rm, LSL # */
-static  void arm6C0(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STRB, 16); }
+static  void arm6C0(uint32_t opcode) { STR_POSTINC(OFFSET_LSL, OP_STRB); }
 /* STRB[T] Rd, [Rn], Rm, LSR # */
-static  void arm6C2(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STRB, 16); }
+static  void arm6C2(uint32_t opcode) { STR_POSTINC(OFFSET_LSR, OP_STRB); }
 /* STRB[T] Rd, [Rn], Rm, ASR # */
-static  void arm6C4(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STRB, 16); }
+static  void arm6C4(uint32_t opcode) { STR_POSTINC(OFFSET_ASR, OP_STRB); }
 /* STRB[T] Rd, [Rn], Rm, ROR # */
-static  void arm6C6(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STRB, 16); }
+static  void arm6C6(uint32_t opcode) { STR_POSTINC(OFFSET_ROR, OP_STRB); }
 /* LDRB[T] Rd, [Rn], Rm, LSL # */
-static  void arm6D0(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm6D0(uint32_t opcode) { LDR_POSTINC(OFFSET_LSL, OP_LDRB); }
 /* LDRB[T] Rd, [Rn], Rm, LSR # */
-static  void arm6D2(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm6D2(uint32_t opcode) { LDR_POSTINC(OFFSET_LSR, OP_LDRB); }
 /* LDRB[T] Rd, [Rn], Rm, ASR # */
-static  void arm6D4(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm6D4(uint32_t opcode) { LDR_POSTINC(OFFSET_ASR, OP_LDRB); }
 /* LDRB[T] Rd, [Rn], Rm, ROR # */
-static  void arm6D6(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm6D6(uint32_t opcode) { LDR_POSTINC(OFFSET_ROR, OP_LDRB); }
 /* STR Rd, [Rn, -Rm, LSL #] */
-static  void arm700(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STR, 32); }
+static  void arm700(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STR); }
 /* STR Rd, [Rn, -Rm, LSR #] */
-static  void arm702(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STR, 32); }
+static  void arm702(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STR); }
 /* STR Rd, [Rn, -Rm, ASR #] */
-static  void arm704(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STR, 32); }
+static  void arm704(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STR); }
 /* STR Rd, [Rn, -Rm, ROR #] */
-static  void arm706(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STR, 32); }
+static  void arm706(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STR); }
 /* LDR Rd, [Rn, -Rm, LSL #] */
-static  void arm710(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDR, 32); }
+static  void arm710(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, LSR #] */
-static  void arm712(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDR, 32); }
+static  void arm712(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, ASR #] */
-static  void arm714(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDR, 32); }
+static  void arm714(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, ROR #] */
-static  void arm716(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDR, 32); }
+static  void arm716(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDR); }
 /* STR Rd, [Rn, -Rm, LSL #]! */
-static  void arm720(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STR, 32); }
+static  void arm720(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STR); }
 /* STR Rd, [Rn, -Rm, LSR #]! */
-static  void arm722(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STR, 32); }
+static  void arm722(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STR); }
 /* STR Rd, [Rn, -Rm, ASR #]! */
-static  void arm724(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STR, 32); }
+static  void arm724(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STR); }
 /* STR Rd, [Rn, -Rm, ROR #]! */
-static  void arm726(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STR, 32); }
+static  void arm726(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STR); }
 /* LDR Rd, [Rn, -Rm, LSL #]! */
-static  void arm730(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDR, 32); }
+static  void arm730(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, LSR #]! */
-static  void arm732(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDR, 32); }
+static  void arm732(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, ASR #]! */
-static  void arm734(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDR, 32); }
+static  void arm734(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDR); }
 /* LDR Rd, [Rn, -Rm, ROR #]! */
-static  void arm736(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDR, 32); }
+static  void arm736(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDR); }
 /* STRB Rd, [Rn, -Rm, LSL #] */
-static  void arm740(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STRB, 16); }
+static  void arm740(uint32_t opcode) { STR_PREDEC(OFFSET_LSL, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, LSR #] */
-static  void arm742(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STRB, 16); }
+static  void arm742(uint32_t opcode) { STR_PREDEC(OFFSET_LSR, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, ASR #] */
-static  void arm744(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STRB, 16); }
+static  void arm744(uint32_t opcode) { STR_PREDEC(OFFSET_ASR, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, ROR #] */
-static  void arm746(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STRB, 16); }
+static  void arm746(uint32_t opcode) { STR_PREDEC(OFFSET_ROR, OP_STRB); }
 /* LDRB Rd, [Rn, -Rm, LSL #] */
-static  void arm750(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm750(uint32_t opcode) { LDR_PREDEC(OFFSET_LSL, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, LSR #] */
-static  void arm752(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm752(uint32_t opcode) { LDR_PREDEC(OFFSET_LSR, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, ASR #] */
-static  void arm754(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm754(uint32_t opcode) { LDR_PREDEC(OFFSET_ASR, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, ROR #] */
-static  void arm756(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm756(uint32_t opcode) { LDR_PREDEC(OFFSET_ROR, OP_LDRB); }
 /* STRB Rd, [Rn, -Rm, LSL #]! */
-static  void arm760(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STRB, 16); }
+static  void arm760(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSL, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, LSR #]! */
-static  void arm762(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STRB, 16); }
+static  void arm762(uint32_t opcode) { STR_PREDEC_WB(OFFSET_LSR, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, ASR #]! */
-static  void arm764(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STRB, 16); }
+static  void arm764(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ASR, OP_STRB); }
 /* STRB Rd, [Rn, -Rm, ROR #]! */
-static  void arm766(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STRB, 16); }
+static  void arm766(uint32_t opcode) { STR_PREDEC_WB(OFFSET_ROR, OP_STRB); }
 /* LDRB Rd, [Rn, -Rm, LSL #]! */
-static  void arm770(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm770(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSL, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, LSR #]! */
-static  void arm772(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm772(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_LSR, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, ASR #]! */
-static  void arm774(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm774(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ASR, OP_LDRB); }
 /* LDRB Rd, [Rn, -Rm, ROR #]! */
-static  void arm776(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm776(uint32_t opcode) { LDR_PREDEC_WB(OFFSET_ROR, OP_LDRB); }
 /* STR Rd, [Rn, Rm, LSL #] */
-static  void arm780(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STR, 32); }
+static  void arm780(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STR); }
 /* STR Rd, [Rn, Rm, LSR #] */
-static  void arm782(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STR, 32); }
+static  void arm782(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STR); }
 /* STR Rd, [Rn, Rm, ASR #] */
-static  void arm784(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STR, 32); }
+static  void arm784(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STR); }
 /* STR Rd, [Rn, Rm, ROR #] */
-static  void arm786(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STR, 32); }
+static  void arm786(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STR); }
 /* LDR Rd, [Rn, Rm, LSL #] */
-static  void arm790(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDR, 32); }
+static  void arm790(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDR); }
 /* LDR Rd, [Rn, Rm, LSR #] */
-static  void arm792(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDR, 32); }
+static  void arm792(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDR); }
 /* LDR Rd, [Rn, Rm, ASR #] */
-static  void arm794(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDR, 32); }
+static  void arm794(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDR); }
 /* LDR Rd, [Rn, Rm, ROR #] */
-static  void arm796(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDR, 32); }
+static  void arm796(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDR); }
 /* STR Rd, [Rn, Rm, LSL #]! */
-static  void arm7A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STR, 32); }
+static  void arm7A0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STR); }
 /* STR Rd, [Rn, Rm, LSR #]! */
-static  void arm7A2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STR, 32); }
+static  void arm7A2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STR); }
 /* STR Rd, [Rn, Rm, ASR #]! */
-static  void arm7A4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STR, 32); }
+static  void arm7A4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STR); }
 /* STR Rd, [Rn, Rm, ROR #]! */
-static  void arm7A6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STR, 32); }
+static  void arm7A6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STR); }
 /* LDR Rd, [Rn, Rm, LSL #]! */
-static  void arm7B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDR, 32); }
+static  void arm7B0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDR); }
 /* LDR Rd, [Rn, Rm, LSR #]! */
-static  void arm7B2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDR, 32); }
+static  void arm7B2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDR); }
 /* LDR Rd, [Rn, Rm, ASR #]! */
-static  void arm7B4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDR, 32); }
+static  void arm7B4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDR); }
 /* LDR Rd, [Rn, Rm, ROR #]! */
-static  void arm7B6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDR, 32); }
+static  void arm7B6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDR); }
 /* STRB Rd, [Rn, Rm, LSL #] */
-static  void arm7C0(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STRB, 16); }
+static  void arm7C0(uint32_t opcode) { STR_PREINC(OFFSET_LSL, OP_STRB); }
 /* STRB Rd, [Rn, Rm, LSR #] */
-static  void arm7C2(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STRB, 16); }
+static  void arm7C2(uint32_t opcode) { STR_PREINC(OFFSET_LSR, OP_STRB); }
 /* STRB Rd, [Rn, Rm, ASR #] */
-static  void arm7C4(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STRB, 16); }
+static  void arm7C4(uint32_t opcode) { STR_PREINC(OFFSET_ASR, OP_STRB); }
 /* STRB Rd, [Rn, Rm, ROR #] */
-static  void arm7C6(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STRB, 16); }
+static  void arm7C6(uint32_t opcode) { STR_PREINC(OFFSET_ROR, OP_STRB); }
 /* LDRB Rd, [Rn, Rm, LSL #] */
-static  void arm7D0(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm7D0(uint32_t opcode) { LDR_PREINC(OFFSET_LSL, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, LSR #] */
-static  void arm7D2(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm7D2(uint32_t opcode) { LDR_PREINC(OFFSET_LSR, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, ASR #] */
-static  void arm7D4(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm7D4(uint32_t opcode) { LDR_PREINC(OFFSET_ASR, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, ROR #] */
-static  void arm7D6(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm7D6(uint32_t opcode) { LDR_PREINC(OFFSET_ROR, OP_LDRB); }
 /* STRB Rd, [Rn, Rm, LSL #]! */
-static  void arm7E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STRB, 16); }
+static  void arm7E0(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSL, OP_STRB); }
 /* STRB Rd, [Rn, Rm, LSR #]! */
-static  void arm7E2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STRB, 16); }
+static  void arm7E2(uint32_t opcode) { STR_PREINC_WB(OFFSET_LSR, OP_STRB); }
 /* STRB Rd, [Rn, Rm, ASR #]! */
-static  void arm7E4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STRB, 16); }
+static  void arm7E4(uint32_t opcode) { STR_PREINC_WB(OFFSET_ASR, OP_STRB); }
 /* STRB Rd, [Rn, Rm, ROR #]! */
-static  void arm7E6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STRB, 16); }
+static  void arm7E6(uint32_t opcode) { STR_PREINC_WB(OFFSET_ROR, OP_STRB); }
 /* LDRB Rd, [Rn, Rm, LSL #]! */
-static  void arm7F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDRB, 16); }
+static  void arm7F0(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSL, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, LSR #]! */
-static  void arm7F2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDRB, 16); }
+static  void arm7F2(uint32_t opcode) { LDR_PREINC_WB(OFFSET_LSR, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, ASR #]! */
-static  void arm7F4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDRB, 16); }
+static  void arm7F4(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ASR, OP_LDRB); }
 /* LDRB Rd, [Rn, Rm, ROR #]! */
-static  void arm7F6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDRB, 16); }
+static  void arm7F6(uint32_t opcode) { LDR_PREINC_WB(OFFSET_ROR, OP_LDRB); }
 
 /* STM/LDM //////////////////////////////////////////////////////////////// */
 
-/* Portable count-trailing-zeros for a uint32_t. Each LDM/STM iterates over
- * the set bits of the register list (16-bit field in the opcode), pulling
- * the lowest set bit each step.  list is never zero at the call site (the
- * while-loop guards it), so the undefined-for-zero case can't arise. */
-#if defined(__GNUC__) || defined(__clang__)
-#define CTZ_U32(x) __builtin_ctz((unsigned int)(x))
-#elif defined(_MSC_VER)
-#include <intrin.h>
-#pragma intrinsic(_BitScanForward)
-static INLINE int _ctz_u32_msvc(uint32_t x)
+
+/* The registers of the user mode, for LDM and STM with ^. In FIQ mode r8 to r12
+ * are the ones of FIQ. */
+static int userRegister(int reg)
 {
-    unsigned long idx;
-    _BitScanForward(&idx, x);
-    return (int)idx;
-}
-#define CTZ_U32(x) _ctz_u32_msvc((uint32_t)(x))
-#else
-static INLINE int _ctz_u32_fallback(uint32_t x)
-{
-    int n = 0;
-    while (!(x & 1u)) { x >>= 1; n++; }
-    return n;
-}
-#define CTZ_U32(x) _ctz_u32_fallback((uint32_t)(x))
-#endif
+	static const uint8_t fiq[5] = { R8_FIQ, R9_FIQ, R10_FIQ, R11_FIQ, R12_FIQ };
 
-/* Single-register bus access bodies, used inside the loops below.  The
- * timing logic (`count ? SEQ : NSEQ`) preserves the first-N-then-S access
- * pattern that the ARM7TDMI prefetcher would produce. */
-#define LDM_LOAD_ONE(reg_idx) do { \
-        int dataticks_value; \
-        bus.reg[(reg_idx)].I = CPUReadMemory(address); \
-        dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) \
-                                : DATATICKS_ACCESS_32BIT(address); \
-        DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-        clockTicks += 1 + dataticks_value; \
-        count++; \
-        address += 4; \
-    } while (0)
-
-#define STM_STORE_ONE(reg_idx) do { \
-        int dataticks_value; \
-        CPUWriteMemory(address, bus.reg[(reg_idx)].I); \
-        dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) \
-                                : DATATICKS_ACCESS_32BIT(address); \
-        DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-        clockTicks += 1 + dataticks_value; \
-        count++; \
-        address += 4; \
-    } while (0)
-
-#define STMW_STORE_ONE(reg_idx) do { \
-        int dataticks_value; \
-        CPUWriteMemory(address, bus.reg[(reg_idx)].I); \
-        dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) \
-                                : DATATICKS_ACCESS_32BIT(address); \
-        DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-        clockTicks += 1 + dataticks_value; \
-        bus.reg[base].I = temp; \
-        count++; \
-        address += 4; \
-    } while (0)
-
-/* Iterate bits 0..7 of the register list -> regs 0..7 (no remap). */
-#define LDM_LOW \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { LDM_LOAD_ONE(CTZ_U32(_list)); _list &= _list - 1u; } \
-    } while (0)
-
-/* Iterate bits 8..14 of the register list -> regs 8..14 (no remap). */
-#define LDM_HIGH \
-    do { uint32_t _list = (opcode >> 8) & 0x7Fu; \
-         while (_list) { LDM_LOAD_ONE(CTZ_U32(_list) + 8); _list &= _list - 1u; } \
-    } while (0)
-
-/* Iterate bits 8..14 with S-bit semantics: r8-r12 come from FIQ-banked regs
- * when in FIQ mode, r13/r14 come from USR-banked regs when not in USR/SYS.
- * Build a 7-entry mapping once, then loop. */
-#define LDM_HIGH_2 \
-    do { uint8_t _map[7]; uint32_t _list = (opcode >> 8) & 0x7Fu; \
-        if (armMode == 0x11) { \
-            _map[0] = R8_FIQ;  _map[1] = R9_FIQ;  _map[2] = R10_FIQ; \
-            _map[3] = R11_FIQ; _map[4] = R12_FIQ; \
-        } else { \
-            _map[0] = 8;  _map[1] = 9;  _map[2] = 10; \
-            _map[3] = 11; _map[4] = 12; \
-        } \
-        if (armMode != 0x10 && armMode != 0x1F) { \
-            _map[5] = R13_USR; _map[6] = R14_USR; \
-        } else { \
-            _map[5] = 13; _map[6] = 14; \
-        } \
-        while (_list) { int _b = CTZ_U32(_list); \
-            LDM_LOAD_ONE(_map[_b]); _list &= _list - 1u; } \
-    } while (0)
-
-/* STM variants without write-back. */
-#define STM_LOW \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { STM_STORE_ONE(CTZ_U32(_list)); _list &= _list - 1u; } \
-    } while (0)
-
-#define STM_HIGH \
-    do { uint32_t _list = (opcode >> 8) & 0x7Fu; \
-         while (_list) { STM_STORE_ONE(CTZ_U32(_list) + 8); _list &= _list - 1u; } \
-    } while (0)
-
-#define STM_HIGH_2 \
-    do { uint8_t _map[7]; uint32_t _list = (opcode >> 8) & 0x7Fu; \
-        if (armMode == 0x11) { \
-            _map[0] = R8_FIQ;  _map[1] = R9_FIQ;  _map[2] = R10_FIQ; \
-            _map[3] = R11_FIQ; _map[4] = R12_FIQ; \
-        } else { \
-            _map[0] = 8;  _map[1] = 9;  _map[2] = 10; \
-            _map[3] = 11; _map[4] = 12; \
-        } \
-        if (armMode != 0x10 && armMode != 0x1F) { \
-            _map[5] = R13_USR; _map[6] = R14_USR; \
-        } else { \
-            _map[5] = 13; _map[6] = 14; \
-        } \
-        while (_list) { int _b = CTZ_U32(_list); \
-            STM_STORE_ONE(_map[_b]); _list &= _list - 1u; } \
-    } while (0)
-
-/* STM variants with per-iteration write-back of `temp` to base register.
- * Mirrors STMW_REG: temp is idempotent across iters but the write makes
- * "base in list and not lowest" store the written-back value, matching
- * ARMv4 semantics. */
-#define STMW_LOW \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { STMW_STORE_ONE(CTZ_U32(_list)); _list &= _list - 1u; } \
-    } while (0)
-
-#define STMW_HIGH \
-    do { uint32_t _list = (opcode >> 8) & 0x7Fu; \
-         while (_list) { STMW_STORE_ONE(CTZ_U32(_list) + 8); _list &= _list - 1u; } \
-    } while (0)
-
-#define STMW_HIGH_2 \
-    do { uint8_t _map[7]; uint32_t _list = (opcode >> 8) & 0x7Fu; \
-        if (armMode == 0x11) { \
-            _map[0] = R8_FIQ;  _map[1] = R9_FIQ;  _map[2] = R10_FIQ; \
-            _map[3] = R11_FIQ; _map[4] = R12_FIQ; \
-        } else { \
-            _map[0] = 8;  _map[1] = 9;  _map[2] = 10; \
-            _map[3] = 11; _map[4] = 12; \
-        } \
-        if (armMode != 0x10 && armMode != 0x1F) { \
-            _map[5] = R13_USR; _map[6] = R14_USR; \
-        } else { \
-            _map[5] = 13; _map[6] = 14; \
-        } \
-        while (_list) { int _b = CTZ_U32(_list); \
-            STMW_STORE_ONE(_map[_b]); _list &= _list - 1u; } \
-    } while (0)
-
-#define STM_PC \
-    if (opcode & (1U<<15)) {                            \
-        int dataticks_value;                            \
-        CPUWriteMemory(address, bus.reg[15].I+4);           \
-	dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) : DATATICKS_ACCESS_32BIT(address); \
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-	clockTicks += 1 + dataticks_value; \
-        count++;                                        \
-    }
-#define STMW_PC \
-    if (opcode & (1U<<15)) {                            \
-        int dataticks_value;                            \
-        CPUWriteMemory(address, bus.reg[15].I+4);           \
-	dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) : DATATICKS_ACCESS_32BIT(address); \
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-	clockTicks += 1 + dataticks_value; \
-        bus.reg[base].I = temp;                             \
-        count++;                                        \
-    }
-#define STM_ALL \
-    STM_LOW;                                            \
-    STM_HIGH;                                           \
-    STM_PC;
-#define STMW_ALL \
-    STMW_LOW;                                           \
-    STMW_HIGH;                                          \
-    STMW_PC;
-#define LDM_ALL \
-    LDM_LOW;                                            \
-    LDM_HIGH;                                           \
-    if (opcode & (1U<<15)) {                            \
-        int dataticks_value;                            \
-        bus.reg[15].I = CPUReadMemory(address);             \
-	dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) : DATATICKS_ACCESS_32BIT(address); \
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-	clockTicks += 1 + dataticks_value; \
-        count++;                                        \
-    }                                                   \
-    if (opcode & (1U<<15)) {                            \
-        bus.armNextPC = bus.reg[15].I;                          \
-        bus.reg[15].I += 4;                                 \
-        ARM_PREFETCH;                                   \
-        clockTicks += CLOCKTICKS_UPDATE_TYPE32;\
-    }
-#define STM_ALL_2 \
-    STM_LOW;                                            \
-    STM_HIGH_2;                                         \
-    STM_PC;
-#define STMW_ALL_2 \
-    STMW_LOW;                                           \
-    STMW_HIGH_2;                                        \
-    STMW_PC;
-#define LDM_ALL_2 \
-    LDM_LOW;                                            \
-    if (opcode & (1U<<15)) {                            \
-        int dataticks_value;                            \
-        LDM_HIGH;                                       \
-        bus.reg[15].I = CPUReadMemory(address);             \
-	dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) : DATATICKS_ACCESS_32BIT(address); \
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-	clockTicks += 1 + dataticks_value; \
-        count++;                                        \
-    } else {                                            \
-        LDM_HIGH_2;                                     \
-    }
-#define LDM_ALL_2B \
-    if (opcode & (1U<<15)) {                            \
-	if(armMode != (bus.reg[17].I & 0x1F)) \
-	    CPUSwitchMode(bus.reg[17].I & 0x1F, false, true);   \
-        if (armState) {                                 \
-            bus.armNextPC = bus.reg[15].I & 0xFFFFFFFC;         \
-            bus.reg[15].I = bus.armNextPC + 4;                  \
-            ARM_PREFETCH;                               \
-        } else {                                        \
-            bus.armNextPC = bus.reg[15].I & 0xFFFFFFFE;         \
-            bus.reg[15].I = bus.armNextPC + 2;                  \
-            THUMB_PREFETCH;                             \
-        }                                               \
-        clockTicks += CLOCKTICKS_UPDATE_TYPE32;\
-    }
-
-
-/* STMDA Rn, {Rlist} */
-static  void arm800(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp + 4) & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
+	if (reg >= 8 && reg <= 12 && armMode == 0x11)
+		return fiq[reg - 8];
+	if ((reg == 13 || reg == 14) && armMode != 0x10 && armMode != 0x1F)
+		return (reg == 13) ? R13_USR : R14_USR;
+	return reg;
 }
 
-/* LDMDA Rn, {Rlist} */
-static  void arm810(uint32_t opcode)
+/* LDM: end is what the base register has after it */
+static void armLoadBlock(uint32_t opcode, uint32_t address, uint32_t end)
 {
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp + 4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
+	const uint32_t base = (opcode >> 16) & 15;
+
+	blockLoad(opcode & 0xFFFF, address & 0xFFFFFFFC);
+	if (opcode & 0x8000)
+	{
+		bus.armNextPC = bus.reg[15].I;
+		bus.reg[15].I += 4;
+		ARM_PREFETCH;
+		clockTicks += CLOCKTICKS_UPDATE_TYPE32;
+	}
+	clockTicks += 2 + codeTicksAccess(BITS_32);
+	if (!(opcode & (1u << base)))
+		bus.reg[base].I = end;
 }
 
-/* STMDA Rn!, {Rlist} */
-static  void arm820(uint32_t opcode)
+/* LDM with ^: to the registers of the user mode or, with PC, back from an
+ * exception */
+static void armLoadBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 {
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp+4) & 0xFFFFFFFC;
-    count = 0;
-    STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
+	const uint32_t base = (opcode >> 16) & 15;
+
+	address &= 0xFFFFFFFC;
+	if (opcode & 0x8000)
+		blockLoad(opcode & 0xFFFF, address);
+	else
+	{
+		uint32_t list = opcode & 0xFFFF;
+		bool first = true;
+
+		bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
+		for (; list; list &= list - 1, address += 4)
+		{
+			bus.reg[userRegister(CTZ_U32(list))].I = CPUReadMemory(address);
+			BLOCK_TICKS(address);
+		}
+	}
+	if (!(opcode & (1u << base)))
+		bus.reg[base].I = end;
+	if (opcode & 0x8000)
+	{
+		if (armMode != (bus.reg[17].I & 0x1F))
+			CPUSwitchMode(bus.reg[17].I & 0x1F, false, true);
+		if (armState)
+		{
+			bus.armNextPC = bus.reg[15].I & 0xFFFFFFFC;
+			bus.reg[15].I = bus.armNextPC + 4;
+			ARM_PREFETCH;
+		}
+		else
+		{
+			bus.armNextPC = bus.reg[15].I & 0xFFFFFFFE;
+			bus.reg[15].I = bus.armNextPC + 2;
+			THUMB_PREFETCH;
+		}
+		clockTicks += CLOCKTICKS_UPDATE_TYPE32;
+	}
+	clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
-/* LDMDA Rn!, {Rlist} */
-static  void arm830(uint32_t opcode)
+static void armStoreBlock(uint32_t opcode, uint32_t address, uint32_t end)
 {
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp + 4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-}
-
-/* STMDA Rn, {Rlist}^ */
-static  void arm840(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp+4) & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDA Rn, {Rlist}^ */
-static  void arm850(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp + 4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMDA Rn!, {Rlist}^ */
-static  void arm860(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp+4) & 0xFFFFFFFC;
-    count = 0;
-    STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDA Rn!, {Rlist}^ */
-static  void arm870(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (temp + 4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIA Rn, {Rlist} */
-static  void arm880(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIA Rn, {Rlist} */
-static  void arm890(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIA Rn!, {Rlist} */
-static  void arm8A0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    uint32_t temp;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
-    STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIA Rn!, {Rlist} */
-static  void arm8B0(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-}
-
-/* STMIA Rn, {Rlist}^ */
-static  void arm8C0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIA Rn, {Rlist}^ */
-static  void arm8D0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIA Rn!, {Rlist}^ */
-static  void arm8E0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    uint32_t temp;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
-    STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIA Rn!, {Rlist}^ */
-static  void arm8F0(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = bus.reg[base].I & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMDB Rn, {Rlist} */
-static  void arm900(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDB Rn, {Rlist} */
-static  void arm910(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMDB Rn!, {Rlist} */
-static  void arm920(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDB Rn!, {Rlist} */
-static  void arm930(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-}
-
-/* STMDB Rn, {Rlist}^ */
-static  void arm940(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDB Rn, {Rlist}^ */
-static  void arm950(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMDB Rn!, {Rlist}^ */
-static  void arm960(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMDB Rn!, {Rlist}^ */
-static  void arm970(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I -
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = temp & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIB Rn, {Rlist} */
-static  void arm980(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIB Rn, {Rlist} */
-static  void arm990(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIB Rn!, {Rlist} */
-static  void arm9A0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    uint32_t temp;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
-    STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIB Rn!, {Rlist} */
-static  void arm9B0(uint32_t opcode)
-{
-    int base;
-    uint32_t temp;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    temp = bus.reg[base].I +
-        4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-    if (!(opcode & (1U << base)))
-        bus.reg[base].I = temp;
-}
-
-/* STMIB Rn, {Rlist}^ */
-static  void arm9C0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(BITS_32);
-}
-
-/* LDMIB Rn, {Rlist}^ */
-static  void arm9D0(uint32_t opcode)
-{
-    int base;
-    uint32_t address;
-    int count;
-    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-    base = (opcode & 0x000F0000) >> 16;
-    address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-    count = 0;
-    LDM_ALL_2;
-    LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(BITS_32);
-}
-
-/* STMIB Rn!, {Rlist}^ */
-static  void arm9E0(uint32_t opcode)
-{
-	int base;
-	uint32_t address;
-	int count;
-	uint32_t temp;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	base = (opcode & 0x000F0000) >> 16;
-	address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-	count = 0;
-	temp = bus.reg[base].I +
-		4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
-	STMW_ALL_2;
+	blockStore(opcode & 0xFFFF, address & 0xFFFFFFFC,
+		&bus.reg[(opcode >> 16) & 15].I, end);
 	clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
-/* LDMIB Rn!, {Rlist}^ */
-static  void arm9F0(uint32_t opcode)
+/* STM with ^: of the registers of the user mode */
+static void armStoreBlockUser(uint32_t opcode, uint32_t address, uint32_t end)
 {
-	int base;
-	uint32_t temp;
-	uint32_t address;
-	int count;
+	uint32_t list = opcode & 0xFFFF;
+	bool first = true;
+
 	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	base = (opcode & 0x000F0000) >> 16;
-	temp = bus.reg[base].I +
-		4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
-	address = (bus.reg[base].I+4) & 0xFFFFFFFC;
-	count = 0;
-	LDM_ALL_2;
-	if (!(opcode & (1U << base)))
-		bus.reg[base].I = temp;
-	LDM_ALL_2B;
-	clockTicks += 2 + codeTicksAccess(BITS_32);
+	for (address &= 0xFFFFFFFC; list; list &= list - 1, address += 4)
+	{
+		CPUWriteMemory(address, (list == 0x8000) ? bus.reg[15].I + 4 :
+			bus.reg[userRegister(CTZ_U32(list))].I);
+		BLOCK_TICKS(address);
+		bus.reg[(opcode >> 16) & 15].I = end;
+	}
+	clockTicks += 1 + codeTicksAccess(BITS_32);
 }
+
+/* From the base down or up, and without the base (B) or with it (A) */
+#define BLOCK_BASE (bus.reg[(opcode >> 16) & 15].I)
+#define BLOCK_SIZE (4 * LIST_COUNT(opcode))
+#define BLOCK_DA (BLOCK_BASE - BLOCK_SIZE + 4)
+#define BLOCK_DB (BLOCK_BASE - BLOCK_SIZE)
+#define BLOCK_IA (BLOCK_BASE)
+#define BLOCK_IB (BLOCK_BASE + 4)
+#define BLOCK_DOWN (BLOCK_BASE - BLOCK_SIZE)
+#define BLOCK_UP   (BLOCK_BASE + BLOCK_SIZE)
+
+/* STMDA Rn, {Rlist} */
+static  void arm800(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DA, BLOCK_BASE); }
+/* LDMDA Rn, {Rlist} */
+static  void arm810(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DA, BLOCK_BASE); }
+/* STMDA Rn!, {Rlist} */
+static  void arm820(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
+/* LDMDA Rn!, {Rlist} */
+static  void arm830(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DA, BLOCK_DOWN); }
+/* STMDA Rn, {Rlist}^ */
+static  void arm840(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
+/* LDMDA Rn, {Rlist}^ */
+static  void arm850(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DA, BLOCK_BASE); }
+/* STMDA Rn!, {Rlist}^ */
+static  void arm860(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
+/* LDMDA Rn!, {Rlist}^ */
+static  void arm870(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DA, BLOCK_DOWN); }
+/* STMIA Rn, {Rlist} */
+static  void arm880(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IA, BLOCK_BASE); }
+/* LDMIA Rn, {Rlist} */
+static  void arm890(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IA, BLOCK_BASE); }
+/* STMIA Rn!, {Rlist} */
+static  void arm8A0(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IA, BLOCK_UP); }
+/* LDMIA Rn!, {Rlist} */
+static  void arm8B0(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IA, BLOCK_UP); }
+/* STMIA Rn, {Rlist}^ */
+static  void arm8C0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
+/* LDMIA Rn, {Rlist}^ */
+static  void arm8D0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IA, BLOCK_BASE); }
+/* STMIA Rn!, {Rlist}^ */
+static  void arm8E0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
+/* LDMIA Rn!, {Rlist}^ */
+static  void arm8F0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IA, BLOCK_UP); }
+/* STMDB Rn, {Rlist} */
+static  void arm900(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DB, BLOCK_BASE); }
+/* LDMDB Rn, {Rlist} */
+static  void arm910(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DB, BLOCK_BASE); }
+/* STMDB Rn!, {Rlist} */
+static  void arm920(uint32_t opcode) { armStoreBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
+/* LDMDB Rn!, {Rlist} */
+static  void arm930(uint32_t opcode) { armLoadBlock(opcode, BLOCK_DB, BLOCK_DOWN); }
+/* STMDB Rn, {Rlist}^ */
+static  void arm940(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
+/* LDMDB Rn, {Rlist}^ */
+static  void arm950(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DB, BLOCK_BASE); }
+/* STMDB Rn!, {Rlist}^ */
+static  void arm960(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
+/* LDMDB Rn!, {Rlist}^ */
+static  void arm970(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_DB, BLOCK_DOWN); }
+/* STMIB Rn, {Rlist} */
+static  void arm980(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IB, BLOCK_BASE); }
+/* LDMIB Rn, {Rlist} */
+static  void arm990(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IB, BLOCK_BASE); }
+/* STMIB Rn!, {Rlist} */
+static  void arm9A0(uint32_t opcode) { armStoreBlock(opcode, BLOCK_IB, BLOCK_UP); }
+/* LDMIB Rn!, {Rlist} */
+static  void arm9B0(uint32_t opcode) { armLoadBlock(opcode, BLOCK_IB, BLOCK_UP); }
+/* STMIB Rn, {Rlist}^ */
+static  void arm9C0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
+/* LDMIB Rn, {Rlist}^ */
+static  void arm9D0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IB, BLOCK_BASE); }
+/* STMIB Rn!, {Rlist}^ */
+static  void arm9E0(uint32_t opcode) { armStoreBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
+/* LDMIB Rn!, {Rlist}^ */
+static  void arm9F0(uint32_t opcode) { armLoadBlockUser(opcode, BLOCK_IB, BLOCK_UP); }
 
 /* B/BL/SWI and (unimplemented) coproc support //////////////////////////// */
 
@@ -5978,211 +5687,113 @@ static  void thumb48(uint32_t opcode)
 /* STR Rd, [Rs, Rn] */
 static  void thumb50(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	CPUWriteMemory(address, bus.reg[opcode & 7].I);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		bus.reg[opcode & 7].I);
 }
 
 /* STRH Rd, [Rs, Rn] */
 static  void thumb52(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	CPUWriteHalfWord(address, bus.reg[opcode&7].I & 0xFFFF);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		bus.reg[opcode & 7].I);
 }
 
 /* STRB Rd, [Rs, Rn] */
 static  void thumb54(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode >>6)&7].I;
-	CPUWriteByte(address, bus.reg[opcode & 7].I & 0xFF);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		bus.reg[opcode & 7].I);
 }
 
 /* LDSB Rd, [Rs, Rn] */
 static  void thumb56(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	bus.reg[opcode&7].I = (int8_t)CPUReadByte(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadS8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		&bus.reg[opcode & 7].I);
 }
 
 /* LDR Rd, [Rs, Rn] */
 static  void thumb58(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	bus.reg[opcode&7].I = CPUReadMemory(address);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoad32(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		&bus.reg[opcode & 7].I);
 }
 
 /* LDRH Rd, [Rs, Rn] */
 static  void thumb5A(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	bus.reg[opcode&7].I = CPUReadHalfWord(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		&bus.reg[opcode & 7].I);
 }
 
 /* LDRB Rd, [Rs, Rn] */
 static  void thumb5C(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	bus.reg[opcode&7].I = CPUReadByte(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		&bus.reg[opcode & 7].I);
 }
 
 /* LDSH Rd, [Rs, Rn] */
 static  void thumb5E(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
-	bus.reg[opcode&7].I = (int16_t)CPUReadHalfWordSigned(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadS16(bus.reg[(opcode >> 3) & 7].I + bus.reg[(opcode >> 6) & 7].I,
+		&bus.reg[opcode & 7].I);
 }
 
 /* STR Rd, [Rs, #Imm] */
 static  void thumb60(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<2);
-	CPUWriteMemory(address, bus.reg[opcode&7].I);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
+		bus.reg[opcode & 7].I);
 }
 
 /* LDR Rd, [Rs, #Imm] */
 static  void thumb68(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<2);
-	bus.reg[opcode&7].I = CPUReadMemory(address);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoad32(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 4,
+		&bus.reg[opcode & 7].I);
 }
 
 /* STRB Rd, [Rs, #Imm] */
 static  void thumb70(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31));
-	CPUWriteByte(address, bus.reg[opcode&7].I & 0xFF);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
+		bus.reg[opcode & 7].I);
 }
 
 /* LDRB Rd, [Rs, #Imm] */
 static  void thumb78(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31));
-	bus.reg[opcode&7].I = CPUReadByte(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadU8(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31),
+		&bus.reg[opcode & 7].I);
 }
 
 /* STRH Rd, [Rs, #Imm] */
 static  void thumb80(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<1);
-	CPUWriteHalfWord(address, bus.reg[opcode&7].I & 0xFFFF);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
+		bus.reg[opcode & 7].I);
 }
 
 /* LDRH Rd, [Rs, #Imm] */
 static  void thumb88(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<1);
-	bus.reg[opcode&7].I = CPUReadHalfWord(address);
-	dataticks_value = DATATICKS_ACCESS_16BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoadU16(bus.reg[(opcode >> 3) & 7].I + ((opcode >> 6) & 31) * 2,
+		&bus.reg[opcode & 7].I);
 }
 
 /* STR R0~R7, [SP, #Imm] */
 static  void thumb90(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	uint8_t regist = (opcode >> 8) & 7;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[13].I + ((opcode&255)<<2);
-	CPUWriteMemory(address, bus.reg[regist].I);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
+	thumbStore32(bus.reg[13].I + (opcode & 255) * 4,
+		bus.reg[(opcode >> 8) & 7].I);
 }
 
 /* LDR R0~R7, [SP, #Imm] */
 static  void thumb98(uint32_t opcode)
 {
-	uint32_t address;
-	int dataticks_value;
-	uint8_t regist = (opcode >> 8) & 7;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = bus.reg[13].I + ((opcode&255)<<2);
-	bus.reg[regist].I = CPUReadMemory(address);
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
+	thumbLoad32(bus.reg[13].I + (opcode & 255) * 4,
+		&bus.reg[(opcode >> 8) & 7].I);
 }
 
 /* PC/stack-related /////////////////////////////////////////////////////// */
@@ -6215,163 +5826,70 @@ static  void thumbB0(uint32_t opcode)
 
 /* Push and pop /////////////////////////////////////////////////////////// */
 
-/* Thumb PUSH/POP iterate bits 0..7 of the 8-bit register list.  Same
- * idea as the ARM LDM/STM ctz-loop rewrite (commit c7a870a): one
- * predictable loop branch with N iterations beats 8 unconditional
- * `if (opcode & (1<<i))` checks where typically half are not-taken.
- * Reuses the LDM_LOAD_ONE / STM_STORE_ONE single-access bodies from
- * the ARM section above. */
-#define PUSH_LOOP \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { STM_STORE_ONE(CTZ_U32(_list)); _list &= _list - 1u; } \
-    } while (0)
-
-#define POP_LOOP \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { LDM_LOAD_ONE(CTZ_U32(_list)); _list &= _list - 1u; } \
-    } while (0)
-
 /* PUSH {Rlist} */
 static  void thumbB4(uint32_t opcode)
 {
-  int count;
-  uint32_t temp;
-  uint32_t address;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  count = 0;
-  temp = bus.reg[13].I - 4 * cpuBitsSet[opcode & 0xff];
-  address = temp & 0xFFFFFFFC;
-  PUSH_LOOP;
-  clockTicks += 1 + codeTicksAccess(BITS_16);
-  bus.reg[13].I = temp;
+	const uint32_t end = bus.reg[13].I - 4 * cpuBitsSet[opcode & 0xFF];
+
+	blockStore(opcode & 0xFF, end & 0xFFFFFFFC, &bus.reg[13].I, end);
+	clockTicks += 1 + codeTicksAccess(BITS_16);
 }
 
 /* PUSH {Rlist, LR} */
 static  void thumbB5(uint32_t opcode)
 {
-  int count;
-  uint32_t temp;
-  uint32_t address;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  count = 0;
-  temp = bus.reg[13].I - 4 - 4 * cpuBitsSet[opcode & 0xff];
-  address = temp & 0xFFFFFFFC;
-  PUSH_LOOP;
-  if (opcode & 0x100) {
-    /* LR push (bit 8 of opcode -> r14); single-reg form of the loop body */
-    STM_STORE_ONE(14);
-  }
-  clockTicks += 1 + codeTicksAccess(BITS_16);
-  bus.reg[13].I = temp;
+	const uint32_t end = bus.reg[13].I - 4 - 4 * cpuBitsSet[opcode & 0xFF];
+
+	blockStore((opcode & 0xFF) | 0x4000, end & 0xFFFFFFFC, &bus.reg[13].I, end);
+	clockTicks += 1 + codeTicksAccess(BITS_16);
 }
 
 /* POP {Rlist} */
 static  void thumbBC(uint32_t opcode)
 {
-  int count;
-  uint32_t address;
-  uint32_t temp;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  count = 0;
-  address = bus.reg[13].I & 0xFFFFFFFC;
-  temp = bus.reg[13].I + 4*cpuBitsSet[opcode & 0xFF];
-  POP_LOOP;
-  bus.reg[13].I = temp;
-  clockTicks += 2 + codeTicksAccess(BITS_16);
+	const uint32_t address = bus.reg[13].I;
+
+	bus.reg[13].I = address + 4 * cpuBitsSet[opcode & 0xFF];
+	blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
+	clockTicks += 2 + codeTicksAccess(BITS_16);
 }
 
 /* POP {Rlist, PC} */
 static  void thumbBD(uint32_t opcode)
 {
-  int count;
-  uint32_t address;
-  uint32_t temp;
-  int dataticks_value;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  count = 0;
-  address = bus.reg[13].I & 0xFFFFFFFC;
-  temp = bus.reg[13].I + 4 + 4*cpuBitsSet[opcode & 0xFF];
-  POP_LOOP;
-  /* PC load (bit 8); kept inline because it has special semantics:
-   * 0xFFFFFFFE mask for Thumb alignment, pipeline flush via THUMB_PREFETCH,
-   * extra +3 clockTicks for the branch, and busPrefetchCount reset. */
-  bus.reg[15].I = (CPUReadMemory(address) & 0xFFFFFFFE);
-  dataticks_value = count ? DATATICKS_ACCESS_32BIT_SEQ(address) : DATATICKS_ACCESS_32BIT(address);
-  DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-  clockTicks += 1 + dataticks_value;
-  count++;
-  bus.armNextPC = bus.reg[15].I;
-  bus.reg[15].I += 2;
-  bus.reg[13].I = temp;
-  THUMB_PREFETCH;
-  bus.busPrefetchCount = 0;
-  clockTicks += 3 + (codeTicksAccess(BITS_16) << 1);
+	const uint32_t address = bus.reg[13].I;
+
+	bus.reg[13].I = address + 4 + 4 * cpuBitsSet[opcode & 0xFF];
+	blockLoad((opcode & 0xFF) | 0x8000, address & 0xFFFFFFFC);
+	bus.armNextPC = bus.reg[15].I & 0xFFFFFFFE;
+	bus.reg[15].I = bus.armNextPC + 2;
+	THUMB_PREFETCH;
+	bus.busPrefetchCount = 0;
+	clockTicks += 3 + (codeTicksAccess(BITS_16) << 1);
 }
 
 /* Load/store multiple //////////////////////////////////////////////////// */
 
-/* Thumb LDMIA/STMIA iterate bits 0..7 of the register list with base reg
- * encoded in bits 8..10 of the opcode (resolved at handler entry).  STM
- * does per-iter write-back of `temp` to bus.reg[regist].I -- matches the
- * ARMv4 semantics where storing the base register after the first iter
- * stores the written-back value.  LDM has no per-iter side effect; the
- * post-loop conditional write-back in the handler handles the base reg
- * when it's not in the list. */
-
-#define THUMB_STM_LOOP(b) \
-    do { uint32_t _list = opcode & 0xFFu; \
-         while (_list) { \
-             int _r = CTZ_U32(_list); \
-             int dataticks_val; \
-             CPUWriteMemory(address, bus.reg[_r].I); \
-             bus.reg[(b)].I = temp; \
-             dataticks_val = count ? DATATICKS_ACCESS_32BIT_SEQ(address) \
-                                   : DATATICKS_ACCESS_32BIT(address); \
-             DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_val); \
-             clockTicks += 1 + dataticks_val; \
-             count++; \
-             address += 4; \
-             _list &= _list - 1u; \
-         } \
-    } while (0)
-
-/* THUMB_LDM_LOOP is structurally identical to POP_LOOP -- iterate bits
- * 0..7 and load each into the matching low reg.  Kept as an alias for
- * caller readability. */
-#define THUMB_LDM_LOOP POP_LOOP
-
 /* STM R0~7!, {Rlist} */
 static  void thumbC0(uint32_t opcode)
 {
-  uint32_t address;
-  uint32_t temp;
-  int count;
-  uint8_t regist = (opcode >> 8) & 7;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  address = bus.reg[regist].I & 0xFFFFFFFC;
-  temp = bus.reg[regist].I + 4*cpuBitsSet[opcode & 0xff];
-  count = 0;
-  /* store */
-  THUMB_STM_LOOP(regist);
-  clockTicks += 1 + codeTicksAccess(BITS_16);
+	uint32_t *base = &bus.reg[(opcode >> 8) & 7].I;
+
+	blockStore(opcode & 0xFF, *base & 0xFFFFFFFC, base,
+		*base + 4 * cpuBitsSet[opcode & 0xFF]);
+	clockTicks += 1 + codeTicksAccess(BITS_16);
 }
 
 /* LDM R0~R7!, {Rlist} */
 static  void thumbC8(uint32_t opcode)
 {
-  uint32_t address;
-  uint32_t temp;
-  int count;
-  uint8_t regist = (opcode >> 8) & 7;
-  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-  address = bus.reg[regist].I & 0xFFFFFFFC;
-  temp = bus.reg[regist].I + 4*cpuBitsSet[opcode & 0xFF];
-  count = 0;
-  /* load */
-  THUMB_LDM_LOOP;
-  clockTicks += 2 + codeTicksAccess(BITS_16);
-  if(!(opcode & (1<<regist)))
-    bus.reg[regist].I = temp;
+	uint32_t *base = &bus.reg[(opcode >> 8) & 7].I;
+	const uint32_t address = *base;
+
+	/* If it is in the list the load replaces it */
+	*base = address + 4 * cpuBitsSet[opcode & 0xFF];
+	blockLoad(opcode & 0xFF, address & 0xFFFFFFFC);
+	clockTicks += 2 + codeTicksAccess(BITS_16);
 }
 
 /* Conditional branches /////////////////////////////////////////////////// */
