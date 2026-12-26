@@ -6401,8 +6401,9 @@ static void thumbExecute(void)
  * backgrounds of the same priority. Transparent pixels are not painted, so only
  * layers that are there take time.
  *
- * Each pixel is a color with the bits below. For color effects the pixel that a
- * layer covers is kept as well, in "below". */
+ * Without color effects the layers are painted into the line of the picture. With
+ * them, each pixel is a color with the bits below, and the pixel that a layer
+ * covers may have to be kept as well, in "below". */
 #define MIX_TARGET1  0x10000  /* The layer is a 1st target of the effect */
 #define MIX_TARGET2  0x20000  /* The layer is a 2nd target */
 #define MIX_SEMI     0x40000  /* It is of a semi-transparent object */
@@ -6412,19 +6413,50 @@ typedef struct
 	uint32_t top[240];
 	uint32_t below[240];
 	uint8_t mask[240];       /* What windows enable for each pixel */
+	uint16_t *line;          /* The line of the picture */
 } mix_line;
 
-/* These functions are inlined where some arguments are constants, for a version
- * of each kind: whether the pixel below has to be kept, and whether there are
- * windows. bit is the one for the layer in window masks. */
-static FORCE_INLINE void mixPixel(const int save, const int windows,
-	mix_line *mix, uint32_t x, uint32_t pixel, uint32_t bit)
+/* What is painted: the line of the picture, the pixels on top, or these with the
+ * ones below */
+#define MIX_LINE  0
+#define MIX_TOP   1
+#define MIX_BELOW 2
+
+/* The pixels from some place in the line */
+typedef struct
 {
-	if(windows && !(mix->mask[x] & bit))
+	uint16_t *line;
+	uint32_t *top;
+	uint32_t *below;
+	const uint8_t *mask;
+} mix_row;
+
+static FORCE_INLINE mix_row mixRow(mix_line *mix, uint32_t x)
+{
+	mix_row row;
+	row.line = &mix->line[x];
+	row.top = &mix->top[x];
+	row.below = &mix->below[x];
+	row.mask = &mix->mask[x];
+	return row;
+}
+
+/* These functions are inlined where some arguments are constants, for a version
+ * of each kind: what is painted, and whether there are windows. bits are those
+ * of the layer that go with the color, and bit is the one in window masks. */
+static FORCE_INLINE void mixPixel(const int kind, const int windows,
+	const mix_row *row, uint32_t x, uint32_t color, uint32_t bits, uint32_t bit)
+{
+	if(windows && !(row->mask[x] & bit))
 		return;
-	if(save)
-		mix->below[x] = mix->top[x];
-	mix->top[x] = pixel;
+	if(kind == MIX_LINE)
+	{
+		row->line[x] = (uint16_t)color;
+		return;
+	}
+	if(kind == MIX_BELOW)
+		row->below[x] = row->top[x];
+	row->top[x] = color | bits;
 }
 
 /* The place of a line in the map of a text background */
@@ -6448,23 +6480,24 @@ static FORCE_INLINE uint32_t textTile(const text_pos *pos, uint32_t column)
  * the loop that it would be. */
 #define TEXT_PIXEL4(n, shift) \
 	if((pixels >> (shift)) & 0xF) \
-		mixPixel(save, windows, mix, x + (n), \
-			colors[(pixels >> (shift)) & 0xF] | bits, bit)
+		mixPixel(kind, windows, &row, n, \
+			colors[(pixels >> (shift)) & 0xF], bits, bit)
 #define TEXT_PIXEL8(n, shift) \
 	if((pixels >> (shift)) & 0xFF) \
-		mixPixel(save, windows, mix, x + (n), \
-			palette[(pixels >> (shift)) & 0xFF] | bits, bit)
+		mixPixel(kind, windows, &row, n, \
+			palette[(pixels >> (shift)) & 0xFF], bits, bit)
 
-static FORCE_INLINE void drawTextLine(const int save, const int windows,
+static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 	const int bpp8, mix_line *mix, const text_pos *pos, int x,
 	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
+	const mix_row line = mixRow(mix, 0);
 	uint32_t column = pos->column;
 
 	for(; x < 240; x += 8, column = (column + 1) & pos->columns)
 	{
 		const uint32_t tile = textTile(pos, column);
-		const uint32_t row = (tile & 0x800) ? 7 - pos->row : pos->row;
+		const uint32_t tile_row = (tile & 0x800) ? 7 - pos->row : pos->row;
 		uint32_t start = 0, end = 8, i, part;
 
 		if(x < 0)
@@ -6474,7 +6507,7 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 
 		if(bpp8)
 		{
-			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 64 + row * 8];
+			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 64 + tile_row * 8];
 			for(part = 0; part < 8; part += 4)
 			{
 				uint32_t pixels = READ32LE(&data[(tile & 0x400) ? 4 - part : part]);
@@ -6482,6 +6515,7 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 					continue;
 				if(start == 0 && end == 8)
 				{
+					const mix_row row = mixRow(mix, x);
 					if(tile & 0x400)
 					{
 						TEXT_PIXEL8(part + 0, 24); TEXT_PIXEL8(part + 1, 16);
@@ -6499,20 +6533,21 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 					const uint32_t color =
 						(pixels >> ((tile & 0x400) ? 24 - i * 8 : i * 8)) & 0xFF;
 					if(color && part + i >= start && part + i < end)
-						mixPixel(save, windows, mix, x + part + i,
-							palette[color] | bits, bit);
+						mixPixel(kind, windows, &line, x + part + i,
+							palette[color], bits, bit);
 				}
 			}
 		}
 		else
 		{
-			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 32 + row * 4];
+			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 32 + tile_row * 4];
 			const uint16_t *colors = &palette[(tile >> 12) * 16];
 			uint32_t pixels = READ32LE(data);
 			if(!pixels || (tile & 0x3FF) >= pos->end)
 				continue;
 			if(start == 0 && end == 8)
 			{
+				const mix_row row = mixRow(mix, x);
 				if(tile & 0x400)
 				{
 					TEXT_PIXEL4(0, 28); TEXT_PIXEL4(1, 24);
@@ -6535,7 +6570,7 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 					const uint32_t color =
 						(pixels >> ((tile & 0x400) ? 28 - i * 4 : i * 4)) & 0xF;
 					if(color)
-						mixPixel(save, windows, mix, x + i, colors[color] | bits, bit);
+						mixPixel(kind, windows, &line, x + i, colors[color], bits, bit);
 				}
 			}
 		}
@@ -6543,10 +6578,11 @@ static FORCE_INLINE void drawTextLine(const int save, const int windows,
 }
 
 /* With horizontal mosaic: the first pixel of each step is seen in all of it. */
-static FORCE_INLINE void drawTextMosaic(const int save, const int windows,
+static FORCE_INLINE void drawTextMosaic(const int kind, const int windows,
 	mix_line *mix, const text_pos *pos, uint32_t xofs, uint32_t mosaicX,
 	bool bpp8, const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
+	const mix_row line = mixRow(mix, 0);
 	uint32_t x = 0;
 
 	while(x < 240)
@@ -6572,24 +6608,24 @@ static FORCE_INLINE void drawTextMosaic(const int save, const int windows,
 
 		if(color)
 			for(; x < end; x++)
-				mixPixel(save, windows, mix, x, palette[color] | bits, bit);
+				mixPixel(kind, windows, &line, x, palette[color], bits, bit);
 		x = end;
 	}
 }
 
-#define DRAW_TEXT(save, windows) \
-static void drawText##save##windows(mix_line *mix, const text_pos *pos, \
+#define DRAW_TEXT(kind, windows) \
+static void drawText##kind##windows(mix_line *mix, const text_pos *pos, \
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette, \
 	uint32_t bits, uint32_t bit) \
 { \
 	if(mosaicX > 1) \
-		drawTextMosaic(save, windows, mix, pos, xofs, mosaicX, bpp8, \
+		drawTextMosaic(kind, windows, mix, pos, xofs, mosaicX, bpp8, \
 			palette, bits, bit); \
 	else if(bpp8) \
-		drawTextLine(save, windows, 1, mix, pos, 0 - (int)xofs, \
+		drawTextLine(kind, windows, 1, mix, pos, 0 - (int)xofs, \
 			palette, bits, bit); \
 	else \
-		drawTextLine(save, windows, 0, mix, pos, 0 - (int)xofs, \
+		drawTextLine(kind, windows, 0, mix, pos, 0 - (int)xofs, \
 			palette, bits, bit); \
 }
 
@@ -6597,18 +6633,21 @@ DRAW_TEXT(0, 0)
 DRAW_TEXT(0, 1)
 DRAW_TEXT(1, 0)
 DRAW_TEXT(1, 1)
+DRAW_TEXT(2, 0)
+DRAW_TEXT(2, 1)
 
 typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
 	uint32_t bits, uint32_t bit);
 
-static const draw_text_t drawText[2][2] = {
+static const draw_text_t drawText[3][2] = {
 	{ drawText00, drawText01 },
-	{ drawText10, drawText11 }
+	{ drawText10, drawText11 },
+	{ drawText20, drawText21 }
 };
 
 static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
-	bool save, bool windows, uint32_t bits)
+	int kind, bool windows, uint32_t bits)
 {
 	uint32_t control;
 	uint32_t hofs;
@@ -6640,7 +6679,7 @@ static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
 	pos.end = (0x10000 - ((control >> 2) & 0x03) * 0x4000) /
 		((control & 0x80) ? 64 : 32);
 
-	drawText[save][windows](mix, &pos, hofs & 7, mosaicX,
+	drawText[kind][windows](mix, &pos, hofs & 7, mosaicX,
 		(control & 0x80) != 0, PAL_U16, bits, 1 << layer);
 }
 
@@ -6689,10 +6728,11 @@ static FORCE_INLINE bool affinePixel(const int kind, const affine_pos *pos,
 }
 
 /* Neither rotated nor scaled: a row is read in order */
-static FORCE_INLINE void drawAffineRow(const int save, const int windows,
-	const int kind, mix_line *mix, const affine_pos *pos,
+static FORCE_INLINE void drawAffineRow(const int kind, const int windows,
+	const int shape, mix_line *mix, const affine_pos *pos,
 	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
+	const mix_row line = mixRow(mix, 0);
 	const uint32_t mask = pos->width - 1;
 	const uint32_t y = (uint32_t)(pos->y >> 8);
 	int left = pos->x >> 8;
@@ -6707,7 +6747,7 @@ static FORCE_INLINE void drawAffineRow(const int save, const int windows,
 			end = (int)pos->width - left;
 	}
 
-	if(kind == AFFINE_TILES)
+	if(shape == AFFINE_TILES)
 	{
 		const uint32_t row_y = y & (pos->height - 1);
 		const uint8_t *map = &pos->map[(row_y >> 3) << pos->shift];
@@ -6721,6 +6761,7 @@ static FORCE_INLINE void drawAffineRow(const int save, const int windows,
 
 			if(i == 0 && x + 8 <= end)
 			{
+				const mix_row row = mixRow(mix, x);
 				uint32_t pixels = READ32LE(&data[0]);
 				if(pixels)
 				{
@@ -6738,22 +6779,23 @@ static FORCE_INLINE void drawAffineRow(const int save, const int windows,
 			}
 			for(; i < 8 && x < end; i++, x++)
 				if(data[i])
-					mixPixel(save, windows, mix, x, palette[data[i]] | bits, bit);
+					mixPixel(kind, windows, &line, x, palette[data[i]], bits, bit);
 		}
 	}
 	else
 	{
 		uint32_t color;
 		for(; x < end; x++)
-			if(affinePixel(kind, pos, palette, left + x, y, &color))
-				mixPixel(save, windows, mix, x, color | bits, bit);
+			if(affinePixel(shape, pos, palette, left + x, y, &color))
+				mixPixel(kind, windows, &line, x, color, bits, bit);
 	}
 }
 
-static FORCE_INLINE void drawAffineLine(const int save, const int windows,
-	const int kind, mix_line *mix, const affine_pos *pos, uint32_t mosaicX,
+static FORCE_INLINE void drawAffineLine(const int kind, const int windows,
+	const int shape, mix_line *mix, const affine_pos *pos, uint32_t mosaicX,
 	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
+	const mix_row line = mixRow(mix, 0);
 	const uint32_t width = pos->width;
 	const uint32_t height = pos->height;
 	const int dx = pos->dx;
@@ -6780,23 +6822,23 @@ static FORCE_INLINE void drawAffineLine(const int save, const int windows,
 				py &= height - 1;
 			}
 			if(px < width && py < height &&
-				affinePixel(kind, pos, palette, px, py, &color))
+				affinePixel(shape, pos, palette, px, py, &color))
 				for(; x < end; x++)
-					mixPixel(save, windows, mix, x, color | bits, bit);
+					mixPixel(kind, windows, &line, x, color, bits, bit);
 			x = end;
 			at_x += dx * (int)mosaicX;
 			at_y += dy * (int)mosaicX;
 		}
 	}
 	else if(dy == 0 && dx == 0x100)
-		drawAffineRow(save, windows, kind, mix, pos, palette, bits, bit);
-	else if(kind == AFFINE_TILES && pos->wrap)
+		drawAffineRow(kind, windows, shape, mix, pos, palette, bits, bit);
+	else if(shape == AFFINE_TILES && pos->wrap)
 	{
 		for(; x < 240; x++)
 		{
-			if(affinePixel(kind, pos, palette, (uint32_t)(at_x >> 8) & (width - 1),
+			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8) & (width - 1),
 				(uint32_t)(at_y >> 8) & (height - 1), &color))
-				mixPixel(save, windows, mix, x, color | bits, bit);
+				mixPixel(kind, windows, &line, x, color, bits, bit);
 			at_x += dx;
 			at_y += dy;
 		}
@@ -6814,9 +6856,9 @@ static FORCE_INLINE void drawAffineLine(const int save, const int windows,
 		}
 		for(; x < end; x++)
 		{
-			if(affinePixel(kind, pos, palette, (uint32_t)(at_x >> 8),
+			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8),
 				(uint32_t)(at_y >> 8), &color))
-				mixPixel(save, windows, mix, x, color | bits, bit);
+				mixPixel(kind, windows, &line, x, color, bits, bit);
 			at_x += dx;
 		}
 	}
@@ -6827,8 +6869,8 @@ static FORCE_INLINE void drawAffineLine(const int save, const int windows,
 			const uint32_t px = (uint32_t)(at_x >> 8);
 			const uint32_t py = (uint32_t)(at_y >> 8);
 			if(px < width && py < height &&
-				affinePixel(kind, pos, palette, px, py, &color))
-				mixPixel(save, windows, mix, x, color | bits, bit);
+				affinePixel(shape, pos, palette, px, py, &color))
+				mixPixel(kind, windows, &line, x, color, bits, bit);
 			at_x += dx;
 			at_y += dy;
 		}
@@ -6836,35 +6878,41 @@ static FORCE_INLINE void drawAffineLine(const int save, const int windows,
 }
 
 /* pos is copied, for the compiler to know that drawing does not change it */
-#define DRAW_AFFINE(kind, save, windows) \
-static void drawAffine##kind##save##windows(mix_line *mix, \
+#define DRAW_AFFINE(shape, kind, windows) \
+static void drawAffine##shape##kind##windows(mix_line *mix, \
 	const affine_pos *at, uint32_t mosaicX, const uint16_t *palette, \
 	uint32_t bits, uint32_t bit) \
 { \
 	const affine_pos pos = *at; \
-	drawAffineLine(save, windows, kind, mix, &pos, mosaicX, palette, bits, bit); \
+	drawAffineLine(kind, windows, shape, mix, &pos, mosaicX, palette, bits, bit); \
 }
 
 DRAW_AFFINE(0, 0, 0)
 DRAW_AFFINE(0, 0, 1)
 DRAW_AFFINE(0, 1, 0)
 DRAW_AFFINE(0, 1, 1)
+DRAW_AFFINE(0, 2, 0)
+DRAW_AFFINE(0, 2, 1)
 DRAW_AFFINE(1, 0, 0)
 DRAW_AFFINE(1, 0, 1)
 DRAW_AFFINE(1, 1, 0)
 DRAW_AFFINE(1, 1, 1)
+DRAW_AFFINE(1, 2, 0)
+DRAW_AFFINE(1, 2, 1)
 DRAW_AFFINE(2, 0, 0)
 DRAW_AFFINE(2, 0, 1)
 DRAW_AFFINE(2, 1, 0)
 DRAW_AFFINE(2, 1, 1)
+DRAW_AFFINE(2, 2, 0)
+DRAW_AFFINE(2, 2, 1)
 
 typedef void (*draw_affine_t)(mix_line *mix, const affine_pos *at,
 	uint32_t mosaicX, const uint16_t *palette, uint32_t bits, uint32_t bit);
 
-static const draw_affine_t drawAffine[3][2][2] = {
-	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 } },
-	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 } },
-	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 } }
+static const draw_affine_t drawAffine[3][3][2] = {
+	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 }, { drawAffine020, drawAffine021 } },
+	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 }, { drawAffine120, drawAffine121 } },
+	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 }, { drawAffine220, drawAffine221 } }
 };
 
 /* A reference point register: 20.8 bits, signed */
@@ -6884,12 +6932,12 @@ static INLINE void affineNextLine(int *x, int *y, int start_x, int start_y,
 }
 
 static void gfxDrawAffineScreen(int layer, int renderer_idx, int mode,
-	mix_line *mix, bool save, bool windows, uint32_t bits)
+	mix_line *mix, int kind, bool windows, uint32_t bits)
 {
 	const uint16_t *matrix;
 	uint32_t control;
 	uint32_t mosaicX = 1;
-	int kind = AFFINE_TILES;
+	int shape = AFFINE_TILES;
 	int start_x, start_y;
 	affine_pos pos;
 	INIT_RENDERER_CONTEXT(renderer_idx);
@@ -6950,14 +6998,14 @@ static void gfxDrawAffineScreen(int layer, int renderer_idx, int mode,
 	}
 	else
 	{
-		kind = (mode == 4) ? AFFINE_BITMAP8 : AFFINE_BITMAP16;
+		shape = (mode == 4) ? AFFINE_BITMAP8 : AFFINE_BITMAP16;
 		pos.width = (mode == 5) ? 160 : 240;
 		pos.height = (mode == 5) ? 128 : 160;
 		if(mode != 3 && (RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x0010))
 			pos.data = &vram[0xA000];
 	}
 
-	drawAffine[kind][save != 0][windows != 0](mix, &pos, mosaicX, PAL_U16, bits,
+	drawAffine[shape][kind][windows != 0](mix, &pos, mosaicX, PAL_U16, bits,
 		1 << layer);
 }
 
@@ -8128,9 +8176,10 @@ void ThreadedRendererStop(void)
 #endif
 
 /* Paints the pixels of the line of objects that have a priority */
-static FORCE_INLINE void mixObjects(const int save, const int windows,
+static FORCE_INLINE void mixObjects(const int kind, const int windows,
 	mix_line *mix, const obj_line *obj, uint32_t priority, uint32_t bits)
 {
+	const mix_row line = mixRow(mix, 0);
 	uint32_t blocks = obj->blocks[priority];
 	uint32_t x;
 	uint32_t end;
@@ -8143,7 +8192,7 @@ static FORCE_INLINE void mixObjects(const int save, const int windows,
 		{
 			const uint32_t pixel = obj->pixels[x];
 			if((pixel >> 25) == priority)
-				mixPixel(save, windows, mix, x, (pixel & 0xFFFF) | bits |
+				mixPixel(kind, windows, &line, x, pixel & 0xFFFF, bits |
 					((pixel & OBJ_SEMI) ? MIX_SEMI : 0), LayerMask_OBJ);
 		}
 	}
@@ -8242,6 +8291,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t targets = 0;
 	uint16_t *lineMix;
 	bool semi;
+	bool mixed;
 	int priority, layer, x;
 	mix_line mix;
 	obj_line obj;
@@ -8276,16 +8326,26 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	if(windows)
 		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
 
+	mix.line = lineMix;
+	mixed = semi || targets;
 	backdrop = PAL_U16[0] | bits[5];
-	for(x = 0; x < 240; x++)
-		mix.top[x] = backdrop;
+	if(mixed)
+	{
+		for(x = 0; x < 240; x++)
+			mix.top[x] = backdrop;
+	}
+	else
+	{
+		for(x = 0; x < 240; x++)
+			lineMix[x] = (uint16_t)backdrop;
+	}
 	/* Nothing is below the backdrop */
 	if(effect == SpecialEffect_Alpha_Blending && (targets & (1 << 5)))
 		memset(mix.below, 0, sizeof(mix.below));
 
 	for(priority = 3; priority >= 0; priority--)
 	{
-		bool save;
+		int kind;
 
 		for(layer = Layer_BG3; layer >= Layer_BG0; layer--)
 		{
@@ -8293,30 +8353,31 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 				(RENDERER_IO_REGISTERS[REG_BG0CNT + layer] & 3) != priority)
 				continue;
 
-			save = effect == SpecialEffect_Alpha_Blending &&
-				(targets & (1 << layer)) != 0;
+			kind = !mixed ? MIX_LINE : (effect == SpecialEffect_Alpha_Blending &&
+				(targets & (1 << layer))) ? MIX_BELOW : MIX_TOP;
 			if(affine & (1 << layer))
-				gfxDrawAffineScreen(layer, renderer_idx, mode, &mix, save, windows,
+				gfxDrawAffineScreen(layer, renderer_idx, mode, &mix, kind, windows,
 					bits[layer]);
 			else
-				gfxDrawTextScreen(layer, renderer_idx, &mix, save, windows,
+				gfxDrawTextScreen(layer, renderer_idx, &mix, kind, windows,
 					bits[layer]);
 		}
 
 		if(obj.blocks[priority])
 		{
-			save = semi || (effect == SpecialEffect_Alpha_Blending &&
-				(targets & LayerMask_OBJ) != 0);
-			if(save)
-				mixObjects(1, windows, &mix, &obj, priority, bits[Layer_OBJ]);
-			else if(windows)
-				mixObjects(0, 1, &mix, &obj, priority, bits[Layer_OBJ]);
+			if(!mixed && windows)
+				mixObjects(MIX_LINE, 1, &mix, &obj, priority, 0);
+			else if(!mixed)
+				mixObjects(MIX_LINE, 0, &mix, &obj, priority, 0);
+			else if(semi || (effect == SpecialEffect_Alpha_Blending &&
+				(targets & LayerMask_OBJ)))
+				mixObjects(MIX_BELOW, windows, &mix, &obj, priority, bits[Layer_OBJ]);
 			else
-				mixObjects(0, 0, &mix, &obj, priority, bits[Layer_OBJ]);
+				mixObjects(MIX_TOP, windows, &mix, &obj, priority, bits[Layer_OBJ]);
 		}
 	}
 
-	if(semi || targets)
+	if(mixed)
 	{
 		const uint32_t blend_a = coeff[RENDERER_COLEV & 0x1F];
 		const uint32_t blend_b = coeff[(RENDERER_COLEV >> 8) & 0x1F];
@@ -8343,8 +8404,16 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		}
 	}
 
-	for(x = 0; x < 240; x++)
-		lineMix[x] = CONVERT_COLOR(mix.top[x]);
+	if(mixed)
+	{
+		for(x = 0; x < 240; x++)
+			lineMix[x] = CONVERT_COLOR(mix.top[x]);
+	}
+	else
+	{
+		for(x = 0; x < 240; x++)
+			lineMix[x] = CONVERT_COLOR(lineMix[x]);
+	}
 
 #if !THREADED_RENDERER
 	if(mode)
