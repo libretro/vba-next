@@ -3730,6 +3730,24 @@ static int memoryLoadSlow(uint32_t address, uint32_t *dest, int kind, int bit32)
 	return clockTicks;
 }
 
+/* VRAM is plain memory up to where it is mirrored. */
+#define IS_PLAIN_VRAM(address) (((address) & 0x18000) != 0x18000)
+
+static int vramLoad(uint32_t address, uint32_t *dest, int kind, int bit32)
+{
+	const uint8_t *data = &vram[address & 0x1FFFF];
+
+	if (!IS_PLAIN_VRAM(address) || (address & (kind == LOAD_32 ? 3 : 1)))
+		return memoryLoadSlow(address, dest, kind, bit32);
+	if (kind == LOAD_32)
+	{
+		*dest = READ32LE((const uint32_t *)data);
+		return 3 + plainTicks(6, memoryWait32[6], bit32);
+	}
+	*dest = READ16LE((const uint16_t *)data);
+	return 3 + plainTicks(6, memoryWait[6], bit32);
+}
+
 /* Programs wait for registers like VCOUNT and KEYINPUT. Timers are left out, as
  * their counters are worked out when they are read. */
 static int ioLoad16(uint32_t address, uint32_t *dest, int bit32)
@@ -3757,6 +3775,8 @@ static FORCE_INLINE int memoryLoad(uint32_t address, uint32_t *dest,
 	{
 		if (kind == LOAD_U16 && region == 4)
 			return ioLoad16(address, dest, bit32);
+		if ((kind == LOAD_U16 || kind == LOAD_32) && region == 6)
+			return vramLoad(address, dest, kind, bit32);
 		return memoryLoadSlow(address, dest, kind, bit32);
 	}
 
@@ -3802,6 +3822,19 @@ static int memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32
 	return clockTicks;
 }
 
+static int vramStore(uint32_t address, uint32_t value, int size, int bit32)
+{
+	if (!IS_PLAIN_VRAM(address))
+		return memoryStoreSlow(address, value, size, bit32);
+	if (size == 32)
+	{
+		WRITE32LE((uint32_t *)&vram[address & 0x1FFFC], value);
+		return 2 + plainTicks(6, memoryWait32[6], bit32);
+	}
+	WRITE16LE((uint16_t *)&vram[address & 0x1FFFE], value);
+	return 2 + plainTicks(6, memoryWait[6], bit32);
+}
+
 static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 	const int size, const int bit32)
 {
@@ -3810,6 +3843,8 @@ static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 
 	if (!IS_PLAIN(region, size == 8 ? PLAIN_WRITES8 : PLAIN_WRITES))
 	{
+		if (size != 8 && region == 6)
+			return vramStore(address, value, size, bit32);
 		return memoryStoreSlow(address, value, size, bit32);
 	}
 
@@ -3922,8 +3957,9 @@ static INLINE int plainBlockTicks(uint32_t region, int count)
 
 /* Whether a block is in one region of plain memory */
 #define IS_PLAIN_BLOCK(address, regions) \
-	(IS_PLAIN((address) >> 24, regions) && \
-	 (((address) + 60) >> 24) == ((address) >> 24))
+	((IS_PLAIN((address) >> 24, regions) && \
+	  (((address) + 60) >> 24) == ((address) >> 24)) || \
+	 (((address) >> 24) == 6 && ((address) & 0x1FFFF) < 0x18000 - 60))
 
 static int blockLoad(uint32_t list, uint32_t address)
 {
