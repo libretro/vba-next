@@ -91,6 +91,9 @@ typedef struct
 	uint32_t armNextPC;
 	uint32_t codeRegion;       /* Where the program is: bits 24 to 27 */
 	int codeTicks;             /* The time to fetch one more instruction from it */
+	int codeTicksN;            /* The wait states if that is not sequential */
+	int codeTicksJump;         /* The time of a jump to it */
+	uint32_t codePrefetch;     /* Whether the prefetch buffer works there */
 	uint32_t codeKey;          /* Which region and state these are for, or 0 */
 	uint32_t prefetch0;        /* The next instructions */
 	uint32_t codeMask;

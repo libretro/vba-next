@@ -28,6 +28,9 @@
 #define CLOCKTICKS_UPDATE_TYPE32  codeTicksAccessSeq32() + 1
 #define CLOCKTICKS_UPDATE_TYPE16P (codeTicksAccessSeq16() << 1) + codeTicksAccess(BITS_16) + 3
 #define CLOCKTICKS_UPDATE_TYPE32P (codeTicksAccessSeq32() << 1) + codeTicksAccess(BITS_32) + 3
+/* The same after a jump, when the prefetch buffer nearly always is empty */
+#define CLOCKTICKS_JUMP16 (bus.busPrefetchCount == 0) ? bus.codeTicksJump : CLOCKTICKS_UPDATE_TYPE16P
+#define CLOCKTICKS_JUMP32 (bus.busPrefetchCount == 0) ? bus.codeTicksJump : CLOCKTICKS_UPDATE_TYPE32P
 
 /* The layers of the screen */
 #define Layer_BG0 0
@@ -377,27 +380,33 @@ static void hardware_reset(void)
  * sequence, for the fetches until the next one. Nearly always these are the same
  * as before: only another region or state changes them, and a write to WAITCNT
  * the time. (state is a bit above the region, so that a key is never 0) */
-#define CODE_FLUSH(state, wait_seq) \
+#define CODE_TIMING(wait, wait_seq) \
+    bus.codeTicks = wait_seq[bus.codeRegion] + 1;\
+    bus.codeTicksN = wait[bus.codeRegion];\
+    bus.codeTicksJump = 2 * wait_seq[bus.codeRegion] + wait[bus.codeRegion] + 3;\
+    bus.codePrefetch = bus.codeRegion - 8 <= 5 && bus.busPrefetchEnable;
+
+#define CODE_FLUSH(state, wait, wait_seq) \
     const uint32_t code_region = bus.armNextPC >> 24;\
     if (bus.codeKey != (code_region | (state)))\
     {\
       bus.codeKey = code_region | (state);\
       bus.codeRegion = code_region & 15;\
-      bus.codeTicks = wait_seq[code_region & 15] + 1;\
+      CODE_TIMING(wait, wait_seq)\
       bus.codeMemory = map[code_region].address;\
       bus.codeMask = map[code_region].mask;\
     }
 
 #define ARM_PREFETCH \
   {\
-    CODE_FLUSH(0x100, memoryWaitSeq32);\
+    CODE_FLUSH(0x100, memoryWait32, memoryWaitSeq32);\
     cpuPrefetch0 = CODE_READ32(bus.armNextPC);\
     cpuPrefetch1 = CODE_READ32(bus.armNextPC+4);\
   }
 
 #define THUMB_PREFETCH \
   {\
-    CODE_FLUSH(0x200, memoryWaitSeq);\
+    CODE_FLUSH(0x200, memoryWait, memoryWaitSeq);\
     cpuPrefetch0 = CODE_READ16(bus.armNextPC);\
     cpuPrefetch1 = CODE_READ16(bus.armNextPC+2);\
   }
@@ -3612,14 +3621,14 @@ static  int arm121(uint32_t opcode)
 			bus.armNextPC = bus.reg[15].I;
 			bus.reg[15].I += 4;
 			ARM_PREFETCH;
-			clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
+			clockTicks = bus.codeTicksJump;
 		} else {
 			CPU_SWITCH_LOOP();
 			bus.reg[15].I = bus.reg[base].I & 0xFFFFFFFE;
 			bus.armNextPC = bus.reg[15].I;
 			bus.reg[15].I += 2;
 			THUMB_PREFETCH;
-			clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
+			clockTicks = bus.codeTicksJump;
 		}
 	}
 	else
@@ -3675,6 +3684,10 @@ static INLINE int _ctz_u32_fallback(uint32_t x)
 static FORCE_INLINE int plainTicks(uint32_t region, int wait, uint8_t bit32)
 {
 	const uint32_t code = bus.codeRegion;
+
+	/* Nearly always the buffer is empty, and stays that */
+	if ((bus.busPrefetchCount | bus.codePrefetch) == 0)
+		return wait + bus.codeTicksN;
 
 	if (CODE_IN_ROM(code) && region < 8)
 	{
@@ -4624,7 +4637,7 @@ static  int armA00(uint32_t opcode)
 	bus.reg[15].I += 4;
 	ARM_PREFETCH;
 
-	clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
+	clockTicks = CLOCKTICKS_JUMP32;
 	bus.busPrefetchCount = 0;
 	return clockTicks;
 }
@@ -4642,7 +4655,7 @@ static  int armB00(uint32_t opcode)
 	bus.reg[15].I += 4;
 	ARM_PREFETCH;
 
-	clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
+	clockTicks = CLOCKTICKS_JUMP32;
 	bus.busPrefetchCount = 0;
 	return clockTicks;
 }
@@ -5765,7 +5778,6 @@ static  int thumb46_3(uint32_t opcode)
 /* BX Rs */
 static  int thumb47(uint32_t opcode)
 {
-	int clockTicks = 0;
 	int base = (opcode >> 3) & 15;
 	bus.busPrefetchCount=0;
 	bus.reg[15].I = bus.reg[base].I;
@@ -5775,8 +5787,6 @@ static  int thumb47(uint32_t opcode)
 		bus.armNextPC = bus.reg[15].I;
 		bus.reg[15].I += 2;
 		THUMB_PREFETCH;
-		clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
-
 	} else {
 		armState = true;
 		CPU_SWITCH_LOOP();
@@ -5784,9 +5794,8 @@ static  int thumb47(uint32_t opcode)
 		bus.armNextPC = bus.reg[15].I;
 		bus.reg[15].I += 4;
 		ARM_PREFETCH;
-		clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 	}
-	return clockTicks;
+	return bus.codeTicksJump;
 }
 
 /* Load/store instructions //////////////////////////////////////////////// */
@@ -5794,18 +5803,12 @@ static  int thumb47(uint32_t opcode)
 /* LDR R0~R7,[PC, #Imm] */
 static  int thumb48(uint32_t opcode)
 {
-	int clockTicks = 0;
-	uint32_t address;
-	int dataticks_value;
-	uint8_t regist = (opcode >> 8) & 7;
-	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
-	address = (bus.reg[15].I & 0xFFFFFFFC) + ((opcode & 0xFF) << 2);
-	bus.reg[regist].I = CPUReadMemoryQuick(address);
-	bus.busPrefetchCount=0;
-	dataticks_value = DATATICKS_ACCESS_32BIT(address);
-	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
-	return clockTicks;
+	const uint32_t address = (bus.reg[15].I & 0xFFFFFFFC) + ((opcode & 0xFF) << 2);
+
+	/* From the memory that the program is in, so nothing is prefetched */
+	bus.reg[(opcode >> 8) & 7].I = CPUReadMemoryQuick(address);
+	bus.busPrefetchCount = 0;
+	return 3 + DATATICKS_ACCESS_32BIT(address) + bus.codeTicksN;
 }
 
 /* STR Rd, [Rs, Rn] */
@@ -6002,7 +6005,7 @@ static  int thumbBD(uint32_t opcode)
 	bus.reg[15].I = bus.armNextPC + 2;
 	THUMB_PREFETCH;
 	bus.busPrefetchCount = 0;
-	clockTicks += 3 + (codeTicksAccess(BITS_16) << 1);
+	clockTicks += 3 + (bus.codeTicksN << 1);
 	return clockTicks;
 }
 
@@ -6041,7 +6044,8 @@ static int thumbBranch(uint32_t opcode)
 {
 	int clockTicks = 0;
 #if !USE_TWEAK_SPEEDHACK
-	clockTicks = CLOCKTICKS_UPDATE_TYPE16;
+	const bool prefetched = bus.busPrefetchCount != 0;
+	clockTicks = prefetched ? CLOCKTICKS_UPDATE_TYPE16 : bus.codeTicks;
 #endif
 	bus.reg[15].I += ((int8_t)(opcode & 0xFF)) * 2;
 	bus.armNextPC = bus.reg[15].I;
@@ -6050,7 +6054,10 @@ static int thumbBranch(uint32_t opcode)
 #if USE_TWEAK_SPEEDHACK
 	clockTicks = 30;
 #else
-	clockTicks += codeTicksAccessSeq16() + codeTicksAccess(BITS_16) + 2;
+	if (prefetched)
+		clockTicks += codeTicksAccessSeq16() + codeTicksAccess(BITS_16) + 2;
+	else
+		clockTicks += bus.codeTicksJump - bus.codeTicks;
 #endif
 	bus.busPrefetchCount = 0;
 	return clockTicks;
@@ -6163,7 +6170,7 @@ static  int thumbE0(uint32_t opcode)
   bus.armNextPC = bus.reg[15].I;
   bus.reg[15].I += 2;
   THUMB_PREFETCH;
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
+  clockTicks = CLOCKTICKS_JUMP16;
   bus.busPrefetchCount=0;
 	return clockTicks;
 }
@@ -6197,7 +6204,7 @@ static  int thumbF8(uint32_t opcode)
   bus.reg[15].I += 2;
   bus.reg[14].I = temp|1;
   THUMB_PREFETCH;
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16P;
+  clockTicks = CLOCKTICKS_JUMP16;
   bus.busPrefetchCount = 0;
 	return clockTicks;
 }
@@ -9490,8 +9497,6 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 			memoryWaitSeq32[13] = (memoryWaitSeq[13] << 1) + 1;
 			memoryWait32[14] = memoryWait[14] + memoryWaitSeq[14] + 1;
 			memoryWaitSeq32[14] = (memoryWaitSeq[14] << 1) + 1;
-			bus.codeTicks = (armState ? memoryWaitSeq32 : memoryWaitSeq)[bus.codeRegion] + 1;
-
 			if((value & 0x4000) == 0x4000)
 				bus.busPrefetchEnable = true;
 			else
@@ -9499,6 +9504,15 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 
 			bus.busPrefetch = false;
 			bus.busPrefetchCount = 0;
+
+			if (armState)
+			{
+				CODE_TIMING(memoryWait32, memoryWaitSeq32)
+			}
+			else
+			{
+				CODE_TIMING(memoryWait, memoryWaitSeq)
+			}
 
 			UPDATE_REG(0x204, value & 0x7FFF);
 			break;
