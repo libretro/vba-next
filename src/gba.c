@@ -373,23 +373,31 @@ static void hardware_reset(void)
 
 #define UPDATE_REG(address, value)	WRITE16LE(((uint16_t *)&ioMem[address]),value);
 /* The two instructions that follow are fetched already. A flush also finds the
- * memory that the program is in, for the fetches until the next one. */
-#define CODE_FLUSH \
+ * memory that the program is in, and the time that it takes to read it in
+ * sequence, for the fetches until the next one. Nearly always these are the same
+ * as before: only another region or state changes them, and a write to WAITCNT
+ * the time. (state is a bit above the region, so that a key is never 0) */
+#define CODE_FLUSH(state, wait_seq) \
     const uint32_t code_region = bus.armNextPC >> 24;\
-    bus.codeRegion = code_region & 15;\
-    bus.codeMemory = map[code_region].address;\
-    bus.codeMask = map[code_region].mask;
+    if (bus.codeKey != (code_region | (state)))\
+    {\
+      bus.codeKey = code_region | (state);\
+      bus.codeRegion = code_region & 15;\
+      bus.codeTicks = wait_seq[code_region & 15] + 1;\
+      bus.codeMemory = map[code_region].address;\
+      bus.codeMask = map[code_region].mask;\
+    }
 
 #define ARM_PREFETCH \
   {\
-    CODE_FLUSH;\
+    CODE_FLUSH(0x100, memoryWaitSeq32);\
     cpuPrefetch0 = CODE_READ32(bus.armNextPC);\
     cpuPrefetch1 = CODE_READ32(bus.armNextPC+4);\
   }
 
 #define THUMB_PREFETCH \
   {\
-    CODE_FLUSH;\
+    CODE_FLUSH(0x200, memoryWaitSeq);\
     cpuPrefetch0 = CODE_READ16(bus.armNextPC);\
     cpuPrefetch1 = CODE_READ16(bus.armNextPC+2);\
   }
@@ -3488,6 +3496,7 @@ static  int arm120(uint32_t opcode)
 	    CPUUpdateFlags(1);
 	    if (!armState) {  /* this should not be allowed, but it seems to work */
 		    THUMB_PREFETCH;
+		    clockTicks = CLOCKTICKS_UPDATE_TYPE32;
 		    bus.reg[15].I = bus.armNextPC + 2;
 	    }
     }
@@ -3555,6 +3564,7 @@ static  int arm320(uint32_t opcode)
 		CPUUpdateFlags(1);
 		if (!armState) {  /* this should not be allowed, but it seems to work */
 			THUMB_PREFETCH;
+			clockTicks = CLOCKTICKS_UPDATE_TYPE32;
 			bus.reg[15].I = bus.armNextPC + 2;
 		}
 	}
@@ -4936,7 +4946,8 @@ static FORCE_INLINE void armLoop(const int cheats)
 
 skipped:
 		if (ticks == 0)
-			ticks = CLOCKTICKS_UPDATE_TYPE32;
+			ticks = (bus.busPrefetchCount == 0) ? bus.codeTicks :
+				CLOCKTICKS_UPDATE_TYPE32;
 		cpuTotalTicks += ticks;
 	} while (cpuTotalTicks < cpuLoopEnd);
 }
@@ -6356,7 +6367,8 @@ static FORCE_INLINE void thumbLoop(const int cheats)
 
 		ticks = (*thumbInsnTable[opcode >> 6])(opcode);
 		if (ticks == 0)
-			ticks = CLOCKTICKS_UPDATE_TYPE16;
+			ticks = (bus.busPrefetchCount == 0) ? bus.codeTicks :
+				CLOCKTICKS_UPDATE_TYPE16;
 		cpuTotalTicks += ticks;
 	} while (cpuTotalTicks < cpuLoopEnd);
 }
@@ -9478,6 +9490,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 			memoryWaitSeq32[13] = (memoryWaitSeq[13] << 1) + 1;
 			memoryWait32[14] = memoryWait[14] + memoryWaitSeq[14] + 1;
 			memoryWaitSeq32[14] = (memoryWaitSeq[14] << 1) + 1;
+			bus.codeTicks = (armState ? memoryWaitSeq32 : memoryWaitSeq)[bus.codeRegion] + 1;
 
 			if((value & 0x4000) == 0x4000)
 				bus.busPrefetchEnable = true;
@@ -9802,6 +9815,7 @@ void CPUReset (void)
 	graphics.layerEnable = io_registers[REG_DISPCNT];
 
 
+	bus.codeKey = 0;   /* The memory of the program can have moved */
 	for(i = 0; i < 256; i++) {
 		map[i].address = (uint8_t *)&unmappedMemory;
 		map[i].mask = 0;

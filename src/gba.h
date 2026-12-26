@@ -90,6 +90,8 @@ typedef struct
 	uint32_t busPrefetchCount;
 	uint32_t armNextPC;
 	uint32_t codeRegion;       /* Where the program is: bits 24 to 27 */
+	int codeTicks;             /* The time to fetch one more instruction from it */
+	uint32_t codeKey;          /* Which region and state these are for, or 0 */
 	uint32_t prefetch0;        /* The next instructions */
 	uint32_t codeMask;
 	uint32_t prefetch1;
