@@ -24,10 +24,10 @@
 
 
 
-#define CLOCKTICKS_UPDATE_TYPE16  codeTicksAccessSeq16(bus.armNextPC) + 1
-#define CLOCKTICKS_UPDATE_TYPE32  codeTicksAccessSeq32(bus.armNextPC) + 1
-#define CLOCKTICKS_UPDATE_TYPE16P (codeTicksAccessSeq16(bus.armNextPC) << 1) + codeTicksAccess(bus.armNextPC, BITS_16) + 3
-#define CLOCKTICKS_UPDATE_TYPE32P (codeTicksAccessSeq32(bus.armNextPC) << 1) + codeTicksAccess(bus.armNextPC, BITS_32) + 3
+#define CLOCKTICKS_UPDATE_TYPE16  codeTicksAccessSeq16() + 1
+#define CLOCKTICKS_UPDATE_TYPE32  codeTicksAccessSeq32() + 1
+#define CLOCKTICKS_UPDATE_TYPE16P (codeTicksAccessSeq16() << 1) + codeTicksAccess(BITS_16) + 3
+#define CLOCKTICKS_UPDATE_TYPE32P (codeTicksAccessSeq32() << 1) + codeTicksAccess(BITS_32) + 3
 
 /* The layers of the screen */
 #define Layer_BG0 0
@@ -372,20 +372,30 @@ static void hardware_reset(void)
 ============================================================ */
 
 #define UPDATE_REG(address, value)	WRITE16LE(((uint16_t *)&ioMem[address]),value);
-#define ARM_PREFETCH_NEXT		cpuPrefetch[1] = CPUReadMemoryQuick(bus.armNextPC+4);
-#define THUMB_PREFETCH_NEXT		cpuPrefetch[1] = CPUReadHalfWordQuick(bus.armNextPC+2);
+/* The two instructions that follow are fetched already. A flush also finds the
+ * memory that the program is in, for the fetches until the next one. */
+#define CODE_FLUSH \
+    const uint32_t code_region = bus.armNextPC >> 24;\
+    bus.codeRegion = code_region & 15;\
+    bus.codeMemory = map[code_region].address;\
+    bus.codeMask = map[code_region].mask;
 
 #define ARM_PREFETCH \
   {\
-    cpuPrefetch[0] = CPUReadMemoryQuick(bus.armNextPC);\
-    cpuPrefetch[1] = CPUReadMemoryQuick(bus.armNextPC+4);\
+    CODE_FLUSH;\
+    cpuPrefetch0 = CODE_READ32(bus.armNextPC);\
+    cpuPrefetch1 = CODE_READ32(bus.armNextPC+4);\
   }
 
 #define THUMB_PREFETCH \
   {\
-    cpuPrefetch[0] = CPUReadHalfWordQuick(bus.armNextPC);\
-    cpuPrefetch[1] = CPUReadHalfWordQuick(bus.armNextPC+2);\
+    CODE_FLUSH;\
+    cpuPrefetch0 = CODE_READ16(bus.armNextPC);\
+    cpuPrefetch1 = CODE_READ16(bus.armNextPC+2);\
   }
+
+#define CODE_READ32(addr) READ32LE(((uint32_t*)&bus.codeMemory[(addr) & bus.codeMask]))
+#define CODE_READ16(addr) READ16LE(((uint16_t*)&bus.codeMemory[(addr) & bus.codeMask]))
 
 /* The three channels with room between them, and a one in each. The hardware
  * rounds, by adding 8 before it divides by 16, or 7 when it subtracts. */
@@ -421,8 +431,16 @@ static INLINE uint32_t gfxAlphaBlend(uint32_t color, uint32_t color2,
 
 
 static int cpuNextEvent = 0;
+/* When the loop that runs instructions stops: at the next event, or before it
+ * if something changes that CPULoop has to know. */
+static int cpuLoopEnd = 0;
+#define CPU_BREAK_LOOP() (cpuNextEvent = cpuLoopEnd = cpuTotalTicks)
+/* After a change between ARM and Thumb */
+#define CPU_SWITCH_LOOP() (cpuLoopEnd = 0)
+
 static bool holdState = false;
-static uint32_t cpuPrefetch[2];
+#define cpuPrefetch0 bus.prefetch0
+#define cpuPrefetch1 bus.prefetch1
 static int cpuTotalTicks = 0;
 
 static uint8_t memoryWait[16] =
@@ -701,78 +719,84 @@ do { \
 #define DATATICKS_ACCESS_16BIT(address) (memoryWait[(address >> 24) & 15])
 #define DATATICKS_ACCESS_16BIT_SEQ(address) (memoryWaitSeq[(address >> 24) & 15])
 
-/* Waitstates when executing opcode */
-static INLINE int codeTicksAccess(uint32_t address, uint8_t bit32) /* THUMB NON SEQ */
-{
-	int addr = (address>>24) & 15;
+/* Waitstates when executing opcode. bus.codeRegion is where the program is: it
+ * changes only when the pipeline is flushed. */
+#define CODE_IN_ROM(region) ((region) - 8 <= 5)
 
-	if ((unsigned)(addr - 0x08) <= 5)
+static INLINE int codeTicksAccess(uint8_t bit32) /* THUMB NON SEQ */
+{
+	const uint32_t region = bus.codeRegion;
+
+	if (CODE_IN_ROM(region))
 	{
-		if (bus.busPrefetchCount&0x1)
+		const uint32_t count = bus.busPrefetchCount;
+		if (count & 0x1)
 		{
-			if (bus.busPrefetchCount&0x2)
+			if (count & 0x2)
 			{
-				bus.busPrefetchCount = ((bus.busPrefetchCount&0xFF)>>2) | (bus.busPrefetchCount&0xFFFFFF00);
+				bus.busPrefetchCount = ((count & 0xFF) >> 2) | (count & 0xFFFFFF00);
 				return 0;
 			}
-			bus.busPrefetchCount = ((bus.busPrefetchCount&0xFF)>>1) | (bus.busPrefetchCount&0xFFFFFF00);
-			return memoryWaitSeq[addr]-1;
+			bus.busPrefetchCount = ((count & 0xFF) >> 1) | (count & 0xFFFFFF00);
+			return memoryWaitSeq[region] - 1;
 		}
 	}
 	bus.busPrefetchCount = 0;
 
 	if(bit32)		/* ARM NON SEQ */
-		return memoryWait32[addr];
-   /* THUMB NON SEQ */
-   return memoryWait[addr];
+		return memoryWait32[region];
+	/* THUMB NON SEQ */
+	return memoryWait[region];
 }
 
-static INLINE int codeTicksAccessSeq16(uint32_t address) /* THUMB SEQ */
+static INLINE int codeTicksAccessSeq16(void) /* THUMB SEQ */
 {
-	int addr = (address>>24) & 15;
+	const uint32_t region = bus.codeRegion;
 
-	if ((unsigned)(addr - 0x08) <= 5)
+	if (CODE_IN_ROM(region))
 	{
-		if (bus.busPrefetchCount&0x1)
+		const uint32_t count = bus.busPrefetchCount;
+		if (count & 0x1)
 		{
-			bus.busPrefetchCount = ((bus.busPrefetchCount&0xFF)>>1) | (bus.busPrefetchCount&0xFFFFFF00);
+			bus.busPrefetchCount = ((count & 0xFF) >> 1) | (count & 0xFFFFFF00);
 			return 0;
 		}
-		else if (bus.busPrefetchCount>0xFF)
+		else if (count > 0xFF)
 		{
-			bus.busPrefetchCount=0;
-			return memoryWait[addr];
+			bus.busPrefetchCount = 0;
+			return memoryWait[region];
 		}
 	}
 	else
 		bus.busPrefetchCount = 0;
 
-	return memoryWaitSeq[addr];
+	return memoryWaitSeq[region];
 }
 
-static INLINE int codeTicksAccessSeq32(uint32_t address) /* ARM SEQ */
+static INLINE int codeTicksAccessSeq32(void) /* ARM SEQ */
 {
-	int addr = (address>>24)&15;
+	const uint32_t region = bus.codeRegion;
 
-	if ((unsigned)(addr - 0x08) <= 5)
+	if (CODE_IN_ROM(region))
 	{
-		if (bus.busPrefetchCount&0x1)
+		const uint32_t count = bus.busPrefetchCount;
+		if (count & 0x1)
 		{
-			if (bus.busPrefetchCount&0x2)
+			if (count & 0x2)
 			{
-				bus.busPrefetchCount = ((bus.busPrefetchCount&0xFF)>>2) | (bus.busPrefetchCount&0xFFFFFF00);
+				bus.busPrefetchCount = ((count & 0xFF) >> 2) | (count & 0xFFFFFF00);
 				return 0;
 			}
-			bus.busPrefetchCount = ((bus.busPrefetchCount&0xFF)>>1) | (bus.busPrefetchCount&0xFFFFFF00);
-			return memoryWaitSeq[addr];
+			bus.busPrefetchCount = ((count & 0xFF) >> 1) | (count & 0xFFFFFF00);
+			return memoryWaitSeq[region];
 		}
-		else if (bus.busPrefetchCount > 0xFF)
+		else if (count > 0xFF)
 		{
-			bus.busPrefetchCount=0;
-			return memoryWait32[addr];
+			bus.busPrefetchCount = 0;
+			return memoryWait32[region];
 		}
 	}
-	return memoryWaitSeq32[addr];
+	return memoryWaitSeq32[region];
 }
 
 #define CPUReadByteQuick(addr)		map[(addr)>>24].address[(addr) & map[(addr)>>24].mask]
@@ -1258,7 +1282,7 @@ static INLINE void CPUWriteByte(uint32_t address, uint8_t b)
 						if(b == 0x80)
 							stopState = true;
 						holdState = 1;
-						cpuNextEvent = cpuTotalTicks;
+						CPU_BREAK_LOOP();
 						break;
 					default: /* every other register */
 						{
@@ -2332,6 +2356,7 @@ static void BIOS_SoftReset (void)
 {
 	uint8_t b;
 	armState = true;
+	CPU_SWITCH_LOOP();
 	armMode = 0x1F;
 	armIrqEnable = false;
 	C_FLAG = V_FLAG = N_FLAG = Z_FLAG = false;
@@ -2569,6 +2594,8 @@ static INLINE uint32_t bios_midikey2freq(uint32_t freq, uint32_t key, uint32_t f
   bus.reg[15].I = 0x08; \
   armState = true; \
   armIrqEnable = false; \
+  if(!savedArmState) \
+    CPU_SWITCH_LOOP(); \
   bus.armNextPC = 0x08; \
   ARM_PREFETCH; \
   bus.reg[15].I += 4; \
@@ -2577,15 +2604,18 @@ static INLINE uint32_t bios_midikey2freq(uint32_t freq, uint32_t key, uint32_t f
 static void CPUUpdateFlags(bool breakLoop)
 {
 	uint32_t CPSR = bus.reg[16].I;
+	const bool wasArm = armState;
 
 	N_FLAG = (CPSR & 0x80000000) ? true: false;
 	Z_FLAG = (CPSR & 0x40000000) ? true: false;
 	C_FLAG = (CPSR & 0x20000000) ? true: false;
 	V_FLAG = (CPSR & 0x10000000) ? true: false;
 	armState = (CPSR & 0x20) ? false : true;
+	if (armState != wasArm)
+		CPU_SWITCH_LOOP();
 	armIrqEnable = (CPSR & 0x80) ? false : true;
 	if (breakLoop && armIrqEnable && (io_registers[REG_IF] & io_registers[REG_IE]) && (io_registers[REG_IME] & 1))
-		cpuNextEvent = cpuTotalTicks;
+		CPU_BREAK_LOOP();
 }
 
 static void CPUSoftwareInterrupt(int comment)
@@ -2611,12 +2641,12 @@ static void CPUSoftwareInterrupt(int comment)
 			break;
 		case 0x02:
 			holdState = true;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x03:
 			holdState = true;
 			stopState = true;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x04:
 		case 0x05:
@@ -2708,25 +2738,43 @@ static void CPUSoftwareInterrupt(int comment)
  #define offset offset_
 #endif
 
-static void armUnknownInsn(uint32_t opcode)
+static void cpuUnknownInsn(void)
 {
-	uint32_t PC = bus.reg[15].I;
-	bool savedArmState = armState;
-	if(armMode != 0x1b )
+	const uint32_t PC = bus.reg[15].I;
+	const bool savedArmState = armState;
+
+	/* It takes the time to fetch it, from where it is */
+	clockTicks = savedArmState ? CLOCKTICKS_UPDATE_TYPE32 : CLOCKTICKS_UPDATE_TYPE16;
+	if(armMode != 0x1b)
 		CPUSwitchMode(0x1b, true, false);
 	bus.reg[14].I = PC - (savedArmState ? 4 : 2);
 	bus.reg[15].I = 0x04;
 	armState = true;
 	armIrqEnable = false;
+	if(!savedArmState)
+		CPU_SWITCH_LOOP();
 	bus.armNextPC = 0x04;
 	ARM_PREFETCH;
 	bus.reg[15].I += 4;
 }
 
+static void armUnknownInsn(uint32_t opcode)
+{
+	(void)opcode;
+	cpuUnknownInsn();
+}
+
 /* Common macros ////////////////////////////////////////////////////////// */
 
-#define NEG(i) ((i) >> 31)
-#define POS(i) ((~(i)) >> 31)
+/* The flags of res = a + b and of res = a - b. Subtractions set the carry if they
+ * do not borrow. ADC and SBC are with a carry that comes in. */
+#define IS_NEG(x) ((int32_t)(x) < 0)
+#define ADD_CARRY(a, b, res)    ((res) < (a))
+#define ADC_CARRY(a, b, res)    IS_NEG(((a) & (b)) | (((a) | (b)) & ~(res)))
+#define ADD_OVERFLOW(a, b, res) IS_NEG(((a) ^ (res)) & ((b) ^ (res)))
+#define SUB_CARRY(a, b, res)    ((a) >= (b))
+#define SBC_CARRY(a, b, res)    IS_NEG(((a) & ~(b)) | (((a) | ~(b)) & ~(res)))
+#define SUB_OVERFLOW(a, b, res) IS_NEG(((a) ^ (b)) & ((a) ^ (res)))
 
 /* The following macros are used for optimization; any not defined for a */
 /* particular compiler/CPU combination default to the C core versions. */
@@ -2753,25 +2801,30 @@ static void armUnknownInsn(uint32_t opcode)
 /* C core */
 
 #define C_SETCOND_LOGICAL \
-    N_FLAG = ((int32_t)res < 0) ? true : false;             \
+    N_FLAG = IS_NEG(res);             \
     Z_FLAG = (res == 0) ? true : false;                 \
     C_FLAG = C_OUT;
 #define C_SETCOND_ADD \
-    N_FLAG = ((int32_t)res < 0) ? true : false;             \
+    N_FLAG = IS_NEG(res);             \
     Z_FLAG = (res == 0) ? true : false;                 \
-    V_FLAG = ((NEG(lhs) & NEG(rhs) & POS(res)) |        \
-              (POS(lhs) & POS(rhs) & NEG(res))) ? true : false;\
-    C_FLAG = ((NEG(lhs) & NEG(rhs)) |                   \
-              (NEG(lhs) & POS(res)) |                   \
-              (NEG(rhs) & POS(res))) ? true : false;
+    V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
+    C_FLAG = ADD_CARRY(lhs, rhs, res);
 #define C_SETCOND_SUB \
-    N_FLAG = ((int32_t)res < 0) ? true : false;             \
+    N_FLAG = IS_NEG(res);             \
     Z_FLAG = (res == 0) ? true : false;                 \
-    V_FLAG = ((NEG(lhs) & POS(rhs) & POS(res)) |        \
-              (POS(lhs) & NEG(rhs) & NEG(res))) ? true : false;\
-    C_FLAG = ((NEG(lhs) & POS(rhs)) |                   \
-              (NEG(lhs) & POS(res)) |                   \
-              (POS(rhs) & POS(res))) ? true : false;
+    V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
+    C_FLAG = SUB_CARRY(lhs, rhs, res);
+
+#define C_SETCOND_ADC \
+    N_FLAG = IS_NEG(res);             \
+    Z_FLAG = (res == 0) ? true : false;                 \
+    V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
+    C_FLAG = ADC_CARRY(lhs, rhs, res);
+#define C_SETCOND_SBC \
+    N_FLAG = IS_NEG(res);             \
+    Z_FLAG = (res == 0) ? true : false;                 \
+    V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
+    C_FLAG = SBC_CARRY(lhs, rhs, res);
 
 #ifndef ALU_INIT_C
  #define ALU_INIT_C \
@@ -3036,7 +3089,7 @@ static void armUnknownInsn(uint32_t opcode)
     bus.reg[dest].I = res;
 #endif
 #ifndef OP_ADCS
- #define OP_ADCS   OP_ADC C_CHECK_PC(C_SETCOND_ADD)
+ #define OP_ADCS   OP_ADC C_CHECK_PC(C_SETCOND_ADC)
 #endif
 #ifndef OP_SBC
  #define OP_SBC \
@@ -3046,7 +3099,7 @@ static void armUnknownInsn(uint32_t opcode)
     bus.reg[dest].I = res;
 #endif
 #ifndef OP_SBCS
- #define OP_SBCS   OP_SBC C_CHECK_PC(C_SETCOND_SUB)
+ #define OP_SBCS   OP_SBC C_CHECK_PC(C_SETCOND_SBC)
 #endif
 #ifndef OP_RSC
  #define OP_RSC \
@@ -3056,7 +3109,7 @@ static void armUnknownInsn(uint32_t opcode)
     bus.reg[dest].I = res;
 #endif
 #ifndef OP_RSCS
- #define OP_RSCS   OP_RSC C_CHECK_PC(C_SETCOND_SUB)
+ #define OP_RSCS   OP_RSC C_CHECK_PC(C_SETCOND_SBC)
 #endif
 #ifndef OP_TST
  #define OP_TST \
@@ -3125,7 +3178,7 @@ static void armUnknownInsn(uint32_t opcode)
 #endif
 #ifndef SETCOND_MULL
  #define SETCOND_MULL \
-     N_FLAG = (bus.reg[dest].I & 0x80000000) ? true : false;\
+     N_FLAG = IS_NEG(bus.reg[dest].I);\
      Z_FLAG = bus.reg[dest].I || bus.reg[acc].I ? false : true;
 #endif
 
@@ -3155,7 +3208,9 @@ static void armUnknownInsn(uint32_t opcode)
 #define ALU_INSN(ALU_INIT, GETVALUE, OP, MODECHANGE, ISREGSHIFT) \
     ALU_INIT GETVALUE OP;                                        \
     if ((opcode & 0x0000F000) != 0x0000F000) {                   \
-        clockTicks = CLOCKTICKS_UPDATE_TYPE32 + ISREGSHIFT;      \
+        /* Otherwise it is only the fetch: the loop does it */   \
+        if (ISREGSHIFT)                                          \
+            clockTicks = CLOCKTICKS_UPDATE_TYPE32 + ISREGSHIFT;  \
     } else {                                                     \
         MODECHANGE;                                              \
         if (armState) {                                          \
@@ -3292,7 +3347,7 @@ DEFINE_ALU_INSN_C (1F, 3F, MVNS, YES)
         clockTicks += 3;                                \
     if (bus.busPrefetchCount == 0)                          \
         bus.busPrefetchCount = ((bus.busPrefetchCount+1)<<clockTicks) - 1; \
-    clockTicks += CYCLES + 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += CYCLES + 1 + codeTicksAccess(BITS_32);
 
 #define OP_MUL \
     bus.reg[dest].I = bus.reg[mult].I * rs;
@@ -3355,8 +3410,9 @@ static  void arm109(uint32_t opcode)
 	CPUWriteMemory(address, bus.reg[opcode&15].I);
 	bus.reg[(opcode >> 12) & 15].I = temp;
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
+	bus.busPrefetch = false;
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(bus.armNextPC, BITS_32);
+	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(BITS_32);
 }
 
 /* SWPB Rd, Rm, [Rn] */
@@ -3368,8 +3424,9 @@ static  void arm149(uint32_t opcode)
 	CPUWriteByte(address, bus.reg[opcode&15].I & 0xFF);
 	bus.reg[(opcode>>12)&15].I = temp;
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
+	bus.busPrefetch = false;
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(bus.armNextPC, BITS_32);
+	clockTicks = 4 + (dataticks_value << 1) + codeTicksAccess(BITS_32);
 }
 
 /* MRS Rd, CPSR */
@@ -3528,6 +3585,7 @@ static  void arm121(uint32_t opcode)
 			ARM_PREFETCH;
 			clockTicks = CLOCKTICKS_UPDATE_TYPE32P;
 		} else {
+			CPU_SWITCH_LOOP();
 			bus.reg[15].I = bus.reg[base].I & 0xFFFFFFFE;
 			bus.armNextPC = bus.reg[15].I;
 			bus.reg[15].I += 2;
@@ -3594,8 +3652,7 @@ static  void arm121(uint32_t opcode)
     int shift;                                          \
     uint32_t offset;                                    \
     uint32_t address;                                   \
-    if (bus.busPrefetchCount == 0)                          \
-        bus.busPrefetch = bus.busPrefetchEnable;                \
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;                \
     CALC_OFFSET;                                        \
     address = CALC_ADDRESS;
 
@@ -3609,7 +3666,7 @@ static  void arm121(uint32_t opcode)
     else \
        dataticks_value = DATATICKS_ACCESS_16BIT(address); \
     DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-    clockTicks = 2 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks = 2 + dataticks_value + codeTicksAccess(BITS_32);
 
 #define LDR(CALC_OFFSET, CALC_ADDRESS, LOAD_DATA, WRITEBACK, SIZE) \
     LDRSTR_INIT(CALC_OFFSET, CALC_ADDRESS);             \
@@ -3633,7 +3690,7 @@ static  void arm121(uint32_t opcode)
     else \
     dataticks_value = DATATICKS_ACCESS_16BIT(address); \
     DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value); \
-    clockTicks += 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 3 + dataticks_value + codeTicksAccess(BITS_32);
 #define STR_POSTDEC(CALC_OFFSET, STORE_DATA, SIZE) \
   STR(CALC_OFFSET, ADDRESS_POST, STORE_DATA, WRITEBACK_NONE, WRITEBACK_POSTDEC, SIZE)
 #define STR_POSTINC(CALC_OFFSET, STORE_DATA, SIZE) \
@@ -4250,15 +4307,14 @@ static  void arm800(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp + 4) & 0xFFFFFFFC;
     count = 0;
     STM_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDA Rn, {Rlist} */
@@ -4268,15 +4324,14 @@ static  void arm810(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp + 4) & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMDA Rn!, {Rlist} */
@@ -4286,15 +4341,14 @@ static  void arm820(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp+4) & 0xFFFFFFFC;
     count = 0;
     STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDA Rn!, {Rlist} */
@@ -4304,15 +4358,14 @@ static  void arm830(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp + 4) & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
 }
@@ -4324,15 +4377,14 @@ static  void arm840(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp+4) & 0xFFFFFFFC;
     count = 0;
     STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDA Rn, {Rlist}^ */
@@ -4342,8 +4394,7 @@ static  void arm850(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4351,7 +4402,7 @@ static  void arm850(uint32_t opcode)
     count = 0;
     LDM_ALL_2;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMDA Rn!, {Rlist}^ */
@@ -4361,15 +4412,14 @@ static  void arm860(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (temp+4) & 0xFFFFFFFC;
     count = 0;
     STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDA Rn!, {Rlist}^ */
@@ -4379,8 +4429,7 @@ static  void arm870(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4390,7 +4439,7 @@ static  void arm870(uint32_t opcode)
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIA Rn, {Rlist} */
@@ -4399,13 +4448,12 @@ static  void arm880(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     STM_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIA Rn, {Rlist} */
@@ -4414,13 +4462,12 @@ static  void arm890(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIA Rn!, {Rlist} */
@@ -4430,15 +4477,14 @@ static  void arm8A0(uint32_t opcode)
     uint32_t address;
     int count;
     uint32_t temp;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
     STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIA Rn!, {Rlist} */
@@ -4448,15 +4494,14 @@ static  void arm8B0(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
 }
@@ -4467,13 +4512,12 @@ static  void arm8C0(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIA Rn, {Rlist}^ */
@@ -4482,14 +4526,13 @@ static  void arm8D0(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     LDM_ALL_2;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIA Rn!, {Rlist}^ */
@@ -4499,15 +4542,14 @@ static  void arm8E0(uint32_t opcode)
     uint32_t address;
     int count;
     uint32_t temp;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = bus.reg[base].I & 0xFFFFFFFC;
     count = 0;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
     STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIA Rn!, {Rlist}^ */
@@ -4517,8 +4559,7 @@ static  void arm8F0(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4528,7 +4569,7 @@ static  void arm8F0(uint32_t opcode)
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMDB Rn, {Rlist} */
@@ -4538,15 +4579,14 @@ static  void arm900(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     STM_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDB Rn, {Rlist} */
@@ -4556,15 +4596,14 @@ static  void arm910(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMDB Rn!, {Rlist} */
@@ -4574,15 +4613,14 @@ static  void arm920(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDB Rn!, {Rlist} */
@@ -4592,15 +4630,14 @@ static  void arm930(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
 }
@@ -4612,15 +4649,14 @@ static  void arm940(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDB Rn, {Rlist}^ */
@@ -4630,8 +4666,7 @@ static  void arm950(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4639,7 +4674,7 @@ static  void arm950(uint32_t opcode)
     count = 0;
     LDM_ALL_2;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMDB Rn!, {Rlist}^ */
@@ -4649,15 +4684,14 @@ static  void arm960(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = temp & 0xFFFFFFFC;
     count = 0;
     STMW_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMDB Rn!, {Rlist}^ */
@@ -4667,8 +4701,7 @@ static  void arm970(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I -
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4678,7 +4711,7 @@ static  void arm970(uint32_t opcode)
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIB Rn, {Rlist} */
@@ -4687,13 +4720,12 @@ static  void arm980(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     STM_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIB Rn, {Rlist} */
@@ -4702,13 +4734,12 @@ static  void arm990(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIB Rn!, {Rlist} */
@@ -4718,15 +4749,14 @@ static  void arm9A0(uint32_t opcode)
     uint32_t address;
     int count;
     uint32_t temp;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
     STMW_ALL;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIB Rn!, {Rlist} */
@@ -4736,15 +4766,14 @@ static  void arm9B0(uint32_t opcode)
     uint32_t temp;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     temp = bus.reg[base].I +
         4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     LDM_ALL;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
     if (!(opcode & (1U << base)))
         bus.reg[base].I = temp;
 }
@@ -4755,13 +4784,12 @@ static  void arm9C0(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     STM_ALL_2;
-    clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIB Rn, {Rlist}^ */
@@ -4770,14 +4798,13 @@ static  void arm9D0(uint32_t opcode)
     int base;
     uint32_t address;
     int count;
-    if (bus.busPrefetchCount == 0)
-        bus.busPrefetch = bus.busPrefetchEnable;
+    bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
     base = (opcode & 0x000F0000) >> 16;
     address = (bus.reg[base].I+4) & 0xFFFFFFFC;
     count = 0;
     LDM_ALL_2;
     LDM_ALL_2B;
-    clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+    clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* STMIB Rn!, {Rlist}^ */
@@ -4787,15 +4814,14 @@ static  void arm9E0(uint32_t opcode)
 	uint32_t address;
 	int count;
 	uint32_t temp;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	base = (opcode & 0x000F0000) >> 16;
 	address = (bus.reg[base].I+4) & 0xFFFFFFFC;
 	count = 0;
 	temp = bus.reg[base].I +
 		4 * (cpuBitsSet[opcode & 0xFF] + cpuBitsSet[(opcode >> 8) & 255]);
 	STMW_ALL_2;
-	clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_32);
+	clockTicks += 1 + codeTicksAccess(BITS_32);
 }
 
 /* LDMIB Rn!, {Rlist}^ */
@@ -4805,8 +4831,7 @@ static  void arm9F0(uint32_t opcode)
 	uint32_t temp;
 	uint32_t address;
 	int count;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	base = (opcode & 0x000F0000) >> 16;
 	temp = bus.reg[base].I +
 		4 * (cpuBitsSet[opcode & 255] + cpuBitsSet[(opcode >> 8) & 255]);
@@ -4816,7 +4841,7 @@ static  void arm9F0(uint32_t opcode)
 	if (!(opcode & (1U << base)))
 		bus.reg[base].I = temp;
 	LDM_ALL_2B;
-	clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_32);
+	clockTicks += 2 + codeTicksAccess(BITS_32);
 }
 
 /* B/BL/SWI and (unimplemented) coproc support //////////////////////////// */
@@ -5055,138 +5080,108 @@ static insnfunc_t armInsnTable[4096] =
     REP256(armF00),                                           /* F00 */
 };
 
+#if USE_CHEATS
 /* Emulates the Cheat System (m) code */
-static INLINE void cpuMasterCodeCheck(void)
+static void cpuMasterCode(void)
 {
-   if((mastercode) && (mastercode == bus.armNextPC))
-   {
-      uint32_t ext = (joy >> 10);
-      cpuTotalTicks += cheatsCheckKeys(io_registers[REG_P1]^0x3FF, ext);
-   }
+	uint32_t ext = (joy >> 10);
+	cpuTotalTicks += cheatsCheckKeys(io_registers[REG_P1]^0x3FF, ext);
 }
 
-/* Wrapper routine (execution loop) /////////////////////////////////////// */
-static int armExecute (void)
-{
-   int ct    = 0;
-   bool test = false;
-    uint32_t cond1 = 0;
-	uint32_t cond2 = 0;
-
-	CACHE_PREFETCH(clockTicks);
-
-	do
-   {
-uint32_t opcode;
-int32_t busprefetch_mask;
-int oldArmNextPC;
-int cond;
-bool cond_res;
-
-      clockTicks = 0;
-
-#if USE_CHEATS
-      cpuMasterCodeCheck();
+#define cpuMasterCodeCheck() \
+	if(mastercode == bus.armNextPC && mastercode) \
+		cpuMasterCode()
+#else
+#define cpuMasterCodeCheck() ((void)0)
 #endif
 
-      if ((bus.armNextPC & 0x0803FFFF) == 0x08020000)
-         bus.busPrefetchCount = 0x100;
+/* Wrapper routine (execution loop) /////////////////////////////////////// */
 
-      opcode = cpuPrefetch[0];
-      cpuPrefetch[0] = cpuPrefetch[1];
+/* Runs until cpuLoopEnd. Instructions set clockTicks to the time that they take,
+ * or leave it at 0 if that is only the fetch of the next one. */
+static void armExecute(void)
+{
+	cpuLoopEnd = cpuNextEvent;
 
-      bus.busPrefetch = false;
-      busprefetch_mask = ((bus.busPrefetchCount & 0xFFFFFE00) | -(bus.busPrefetchCount & 0xFFFFFE00)) >> 31;
-      bus.busPrefetchCount = ((0x100 | (bus.busPrefetchCount & 0xFF)) & busprefetch_mask) | (bus.busPrefetchCount & ~busprefetch_mask);
+	do
+	{
+		const uint32_t opcode = cpuPrefetch0;
+		uint32_t cond;
+		uint32_t pc;
+		int ticks;
 
+		cpuMasterCodeCheck();
 
-      oldArmNextPC = bus.armNextPC;
+		if ((bus.armNextPC & 0x0803FFFF) == 0x08020000)
+			bus.busPrefetchCount = 0x100;
 
-      bus.armNextPC = bus.reg[15].I;
-      bus.reg[15].I += 4;
-      ARM_PREFETCH_NEXT;
+		cpuPrefetch0 = cpuPrefetch1;
+		pc = bus.reg[15].I;
+		bus.armNextPC = pc;
+		pc += 4;
+		bus.reg[15].I = pc;
+		cpuPrefetch1 = CODE_READ32(pc);
 
-      cond = opcode >> 28;
-      cond_res = true;
-      if (cond != 0x0E) {  /* most opcodes are AL (always) */
-         switch(cond) {
-            case 0x00: /* EQ */
-               cond_res = Z_FLAG;
-               break;
-            case 0x01: /* NE */
-               cond_res = !Z_FLAG;
-               break;
-            case 0x02: /* CS */
-               cond_res = C_FLAG;
-               break;
-            case 0x03: /* CC */
-               cond_res = !C_FLAG;
-               break;
-            case 0x04: /* MI */
-               cond_res = N_FLAG;
-               break;
-            case 0x05: /* PL */
-               cond_res = !N_FLAG;
-               break;
-            case 0x06: /* VS */
-               cond_res = V_FLAG;
-               break;
-            case 0x07: /* VC */
-               cond_res = !V_FLAG;
-               break;
-            case 0x08: /* HI */
-               cond_res = C_FLAG && !Z_FLAG;
-               break;
-            case 0x09: /* LS */
-               cond_res = !C_FLAG || Z_FLAG;
-               break;
-            case 0x0A: /* GE */
-               cond_res = N_FLAG == V_FLAG;
-               break;
-            case 0x0B: /* LT */
-               cond_res = N_FLAG != V_FLAG;
-               break;
-            case 0x0C: /* GT */
-               cond_res = !Z_FLAG &&(N_FLAG == V_FLAG);
-               break;
-            case 0x0D: /* LE */
-               cond_res = Z_FLAG || (N_FLAG != V_FLAG);
-               break;
-            case 0x0E: /* AL (impossible, checked above) */
-               cond_res = true;
-               break;
-            case 0x0F:
-            default:
-               /* ??? */
-               cond_res = false;
-               break;
-         }
-      }
+		clockTicks = 0;
+		cond = opcode >> 28;
+		if (cond != 0x0E)
+		{
+			switch (cond)
+			{
+				case 0x00: /* EQ */
+					if (!Z_FLAG) goto skipped;
+					break;
+				case 0x01: /* NE */
+					if (Z_FLAG) goto skipped;
+					break;
+				case 0x02: /* CS */
+					if (!C_FLAG) goto skipped;
+					break;
+				case 0x03: /* CC */
+					if (C_FLAG) goto skipped;
+					break;
+				case 0x04: /* MI */
+					if (!N_FLAG) goto skipped;
+					break;
+				case 0x05: /* PL */
+					if (N_FLAG) goto skipped;
+					break;
+				case 0x06: /* VS */
+					if (!V_FLAG) goto skipped;
+					break;
+				case 0x07: /* VC */
+					if (V_FLAG) goto skipped;
+					break;
+				case 0x08: /* HI */
+					if (!C_FLAG || Z_FLAG) goto skipped;
+					break;
+				case 0x09: /* LS */
+					if (C_FLAG && !Z_FLAG) goto skipped;
+					break;
+				case 0x0A: /* GE */
+					if (N_FLAG != V_FLAG) goto skipped;
+					break;
+				case 0x0B: /* LT */
+					if (N_FLAG == V_FLAG) goto skipped;
+					break;
+				case 0x0C: /* GT */
+					if (Z_FLAG || N_FLAG != V_FLAG) goto skipped;
+					break;
+				case 0x0D: /* LE */
+					if (!Z_FLAG && N_FLAG == V_FLAG) goto skipped;
+					break;
+				default:   /* never */
+					goto skipped;
+			}
+		}
+		(*armInsnTable[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x0F)])(opcode);
 
-      if (cond_res)
-      {
-         cond1 = (opcode>>16)&0xFF0;
-         cond2 = (opcode>>4)&0x0F;
-
-         (*armInsnTable[(cond1| cond2)])(opcode);
-
-      }
-      ct = clockTicks;
-
-      if (ct < 0)
-         return 0;
-
-      /*/ better pipelining */
-
-      if (ct == 0)
-         clockTicks = 1 + codeTicksAccessSeq32(oldArmNextPC);
-
-      cpuTotalTicks += clockTicks;
-
-      test = cpuTotalTicks < cpuNextEvent && armState && !holdState;
-   }while (test);
-
-	return 1;
+skipped:
+		ticks = clockTicks;
+		if (ticks == 0)
+			ticks = CLOCKTICKS_UPDATE_TYPE32;
+		cpuTotalTicks += ticks;
+	} while (cpuTotalTicks < cpuLoopEnd);
 }
 
 /*============================================================
@@ -5195,48 +5190,14 @@ static int armExecute (void)
 
 static  void thumbUnknownInsn(uint32_t opcode)
 {
-	uint32_t PC = bus.reg[15].I;
-	bool savedArmState = armState;
-	if(armMode != 0x1b)
-		CPUSwitchMode(0x1b, true, false);
-	bus.reg[14].I = PC - (savedArmState ? 4 : 2);
-	bus.reg[15].I = 0x04;
-	armState = true;
-	armIrqEnable = false;
-	bus.armNextPC = 0x04;
-	ARM_PREFETCH;
-	bus.reg[15].I += 4;
+	(void)opcode;
+	cpuUnknownInsn();
 }
 
-#define NEG(i) ((i) >> 31)
-#define POS(i) ((~(i)) >> 31)
-
-/* C core */
-#ifndef ADDCARRY
- #define ADDCARRY(a, b, c) \
-  C_FLAG = ((NEG(a) & NEG(b)) |\
-            (NEG(a) & POS(c)) |\
-            (NEG(b) & POS(c))) ? true : false;
-#endif
-
-#ifndef ADDOVERFLOW
- #define ADDOVERFLOW(a, b, c) \
-  V_FLAG = ((NEG(a) & NEG(b) & POS(c)) |\
-            (POS(a) & POS(b) & NEG(c))) ? true : false;
-#endif
-
-#ifndef SUBCARRY
- #define SUBCARRY(a, b, c) \
-  C_FLAG = ((NEG(a) & POS(b)) |\
-            (NEG(a) & POS(c)) |\
-            (POS(b) & POS(c))) ? true : false;
-#endif
-
-#ifndef SUBOVERFLOW
- #define SUBOVERFLOW(a, b, c)\
-  V_FLAG = ((NEG(a) & POS(b) & POS(c)) |\
-            (POS(a) & NEG(b) & NEG(c))) ? true : false;
-#endif
+#define ADDCARRY(a, b, c)    C_FLAG = ADD_CARRY(a, b, c)
+#define ADDOVERFLOW(a, b, c) V_FLAG = ADD_OVERFLOW(a, b, c)
+#define SUBCARRY(a, b, c)    C_FLAG = SUB_CARRY(a, b, c)
+#define SUBOVERFLOW(a, b, c) V_FLAG = SUB_OVERFLOW(a, b, c)
 
 #ifndef ADD_RD_RS_RN
  #define ADD_RD_RS_RN(N) \
@@ -5246,7 +5207,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs + rhs;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5260,7 +5221,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs + rhs;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5278,7 +5239,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs + rhs;\
      bus.reg[(d)].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5291,7 +5252,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = value;\
      uint32_t res = lhs + rhs;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5305,8 +5266,8 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs + rhs + (uint32_t)C_FLAG;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
-     ADDCARRY(lhs, rhs, res);\
+     N_FLAG = IS_NEG(res);\
+     C_FLAG = ADC_CARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
 #endif
@@ -5319,7 +5280,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs - rhs;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5333,7 +5294,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs - rhs;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5350,7 +5311,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs - rhs;\
      bus.reg[(d)].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5372,7 +5333,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = (opcode & 255);\
      uint32_t res = lhs - rhs;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5385,8 +5346,8 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = lhs - rhs - !((uint32_t)C_FLAG);\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
-     SUBCARRY(lhs, rhs, res);\
+     N_FLAG = IS_NEG(res);\
+     C_FLAG = SBC_CARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
 #endif
@@ -5448,7 +5409,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t res = rhs - lhs;\
      bus.reg[dest].I = res;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(rhs, lhs, res);\
      SUBOVERFLOW(rhs, lhs, res);\
    }
@@ -5460,7 +5421,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = value;\
      uint32_t res = lhs - rhs;\
      Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = NEG(res) ? true : false;\
+     N_FLAG = IS_NEG(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5472,7 +5433,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
   uint32_t value;\
   OP(N);\
   bus.reg[dest].I = value;\
-  N_FLAG = (value & 0x80000000 ? true : false);\
+  N_FLAG = IS_NEG(value);\
   Z_FLAG = (value ? false : true);
  #define IMM5_INSN_0(OP) \
   int dest = opcode & 0x07;\
@@ -5480,7 +5441,7 @@ static  void thumbUnknownInsn(uint32_t opcode)
   uint32_t value;\
   OP;\
   bus.reg[dest].I = value;\
-  N_FLAG = (value & 0x80000000 ? true : false);\
+  N_FLAG = IS_NEG(value);\
   Z_FLAG = (value ? false : true);
  #define IMM5_LSL(N) \
   int shift = N;\
@@ -5665,7 +5626,7 @@ static  void thumb40_0(uint32_t opcode)
   uint32_t val = (bus.reg[dest].I & bus.reg[(opcode >> 3)&7].I);
 
   /*bus.reg[dest].I &= bus.reg[(opcode >> 3)&7].I; */
-  N_FLAG = val & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(val);
   Z_FLAG = val ? false : true;
 
   bus.reg[dest].I = val;
@@ -5677,7 +5638,7 @@ static  void thumb40_1(uint32_t opcode)
 {
   int dest = opcode & 7;
   bus.reg[dest].I ^= bus.reg[(opcode >> 3)&7].I;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
 }
 
@@ -5699,9 +5660,9 @@ static  void thumb40_2(uint32_t opcode)
     }
     bus.reg[dest].I = value;
   }
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
-  clockTicks = codeTicksAccess(bus.armNextPC, BITS_16)+2;
+  clockTicks = codeTicksAccess(BITS_16)+2;
 }
 
 /* LSR Rd, Rs */
@@ -5722,9 +5683,9 @@ static  void thumb40_3(uint32_t opcode)
     }
     bus.reg[dest].I = value;
   }
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
-  clockTicks = codeTicksAccess(bus.armNextPC, BITS_16)+2;
+  clockTicks = codeTicksAccess(BITS_16)+2;
 }
 
 /* ASR Rd, Rs */
@@ -5747,9 +5708,9 @@ static  void thumb41_0(uint32_t opcode)
       }
     }
   }
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
-  clockTicks = codeTicksAccess(bus.armNextPC, BITS_16)+2;
+  clockTicks = codeTicksAccess(BITS_16)+2;
 }
 
 /* ADC Rd, Rs */
@@ -5783,8 +5744,8 @@ static  void thumb41_3(uint32_t opcode)
       bus.reg[dest].I = value;
     }
   }
-  clockTicks = codeTicksAccess(bus.armNextPC, BITS_16)+2;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  clockTicks = codeTicksAccess(BITS_16)+2;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
 }
 
@@ -5792,7 +5753,7 @@ static  void thumb41_3(uint32_t opcode)
 static  void thumb42_0(uint32_t opcode)
 {
   uint32_t value = bus.reg[opcode & 7].I & bus.reg[(opcode >> 3) & 7].I;
-  N_FLAG = value & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(value);
   Z_FLAG = value ? false : true;
 }
 
@@ -5826,7 +5787,7 @@ static  void thumb43_0(uint32_t opcode)
   int dest = opcode & 7;
   bus.reg[dest].I |= bus.reg[(opcode >> 3) & 7].I;
   Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
 }
 
 /* MUL Rd, Rs */
@@ -5849,9 +5810,9 @@ static  void thumb43_1(uint32_t opcode)
   else
     clockTicks += 3;
   bus.busPrefetchCount = (bus.busPrefetchCount<<clockTicks) | (0xFF>>(8-clockTicks));
-  clockTicks += codeTicksAccess(bus.armNextPC, BITS_16) + 1;
+  clockTicks += codeTicksAccess(BITS_16) + 1;
   Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
 }
 
 /* BIC Rd, Rs */
@@ -5860,7 +5821,7 @@ static  void thumb43_2(uint32_t opcode)
   int dest = opcode & 7;
   bus.reg[dest].I &= (~bus.reg[(opcode >> 3) & 7].I);
   Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
 }
 
 /* MVN Rd, Rs */
@@ -5869,7 +5830,7 @@ static  void thumb43_3(uint32_t opcode)
   int dest = opcode & 7;
   bus.reg[dest].I = ~bus.reg[(opcode >> 3) & 7].I;
   Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = bus.reg[dest].I & 0x80000000 ? true : false;
+  N_FLAG = IS_NEG(bus.reg[dest].I);
 }
 
 /* High-register instructions and BX ////////////////////////////////////// */
@@ -5934,7 +5895,6 @@ static  void thumb45_3(uint32_t opcode)
 static  void thumb46_0(uint32_t opcode)
 {
   bus.reg[opcode&7].I = bus.reg[((opcode>>3)&7)].I;
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 }
 
 
@@ -5942,7 +5902,6 @@ static  void thumb46_0(uint32_t opcode)
 static  void thumb46_1(uint32_t opcode)
 {
   bus.reg[opcode&7].I = bus.reg[((opcode>>3)&7)+8].I;
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 }
 
 /* MOV Hd, Rs */
@@ -5988,6 +5947,7 @@ static  void thumb47(uint32_t opcode)
 
 	} else {
 		armState = true;
+		CPU_SWITCH_LOOP();
 		bus.reg[15].I &= 0xFFFFFFFC;
 		bus.armNextPC = bus.reg[15].I;
 		bus.reg[15].I += 4;
@@ -6004,14 +5964,13 @@ static  void thumb48(uint32_t opcode)
 	uint32_t address;
 	int dataticks_value;
 	uint8_t regist = (opcode >> 8) & 7;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = (bus.reg[15].I & 0xFFFFFFFC) + ((opcode & 0xFF) << 2);
 	bus.reg[regist].I = CPUReadMemoryQuick(address);
 	bus.busPrefetchCount=0;
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* STR Rd, [Rs, Rn] */
@@ -6019,13 +5978,12 @@ static  void thumb50(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	CPUWriteMemory(address, bus.reg[opcode & 7].I);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* STRH Rd, [Rs, Rn] */
@@ -6033,13 +5991,12 @@ static  void thumb52(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	CPUWriteHalfWord(address, bus.reg[opcode&7].I & 0xFFFF);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* STRB Rd, [Rs, Rn] */
@@ -6047,13 +6004,12 @@ static  void thumb54(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode >>6)&7].I;
 	CPUWriteByte(address, bus.reg[opcode & 7].I & 0xFF);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* LDSB Rd, [Rs, Rn] */
@@ -6061,13 +6017,12 @@ static  void thumb56(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = (int8_t)CPUReadByte(address);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* LDR Rd, [Rs, Rn] */
@@ -6075,13 +6030,12 @@ static  void thumb58(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = CPUReadMemory(address);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* LDRH Rd, [Rs, Rn] */
@@ -6089,13 +6043,12 @@ static  void thumb5A(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = CPUReadHalfWord(address);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* LDRB Rd, [Rs, Rn] */
@@ -6103,13 +6056,12 @@ static  void thumb5C(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = CPUReadByte(address);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* LDSH Rd, [Rs, Rn] */
@@ -6117,13 +6069,12 @@ static  void thumb5E(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + bus.reg[(opcode>>6)&7].I;
 	bus.reg[opcode&7].I = (int16_t)CPUReadHalfWordSigned(address);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* STR Rd, [Rs, #Imm] */
@@ -6131,13 +6082,12 @@ static  void thumb60(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<2);
 	CPUWriteMemory(address, bus.reg[opcode&7].I);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* LDR Rd, [Rs, #Imm] */
@@ -6145,13 +6095,12 @@ static  void thumb68(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<2);
 	bus.reg[opcode&7].I = CPUReadMemory(address);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* STRB Rd, [Rs, #Imm] */
@@ -6159,13 +6108,12 @@ static  void thumb70(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31));
 	CPUWriteByte(address, bus.reg[opcode&7].I & 0xFF);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* LDRB Rd, [Rs, #Imm] */
@@ -6173,13 +6121,12 @@ static  void thumb78(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31));
 	bus.reg[opcode&7].I = CPUReadByte(address);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* STRH Rd, [Rs, #Imm] */
@@ -6187,13 +6134,12 @@ static  void thumb80(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<1);
 	CPUWriteHalfWord(address, bus.reg[opcode&7].I & 0xFFFF);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* LDRH Rd, [Rs, #Imm] */
@@ -6201,13 +6147,12 @@ static  void thumb88(uint32_t opcode)
 {
 	uint32_t address;
 	int dataticks_value;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[(opcode>>3)&7].I + (((opcode>>6)&31)<<1);
 	bus.reg[opcode&7].I = CPUReadHalfWord(address);
 	dataticks_value = DATATICKS_ACCESS_16BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* STR R0~R7, [SP, #Imm] */
@@ -6216,13 +6161,12 @@ static  void thumb90(uint32_t opcode)
 	uint32_t address;
 	int dataticks_value;
 	uint8_t regist = (opcode >> 8) & 7;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[13].I + ((opcode&255)<<2);
 	CPUWriteMemory(address, bus.reg[regist].I);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks = dataticks_value + codeTicksAccess(BITS_16) + 2;
 }
 
 /* LDR R0~R7, [SP, #Imm] */
@@ -6231,13 +6175,12 @@ static  void thumb98(uint32_t opcode)
 	uint32_t address;
 	int dataticks_value;
 	uint8_t regist = (opcode >> 8) & 7;
-	if (bus.busPrefetchCount == 0)
-		bus.busPrefetch = bus.busPrefetchEnable;
+	bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
 	address = bus.reg[13].I + ((opcode&255)<<2);
 	bus.reg[regist].I = CPUReadMemoryQuick(address);
 	dataticks_value = DATATICKS_ACCESS_32BIT(address);
 	DATATICKS_ACCESS_BUS_PREFETCH(address, dataticks_value);
-	clockTicks = 3 + dataticks_value + codeTicksAccess(bus.armNextPC, BITS_16);
+	clockTicks = 3 + dataticks_value + codeTicksAccess(BITS_16);
 }
 
 /* PC/stack-related /////////////////////////////////////////////////////// */
@@ -6247,7 +6190,7 @@ static  void thumbA0(uint32_t opcode)
 {
   uint8_t regist = (opcode >> 8) & 7;
   bus.reg[regist].I = (bus.reg[15].I & 0xFFFFFFFC) + ((opcode&255)<<2);
-  clockTicks = 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks = 1 + codeTicksAccess(BITS_16);
 }
 
 /* ADD R0~R7, SP, Imm */
@@ -6255,7 +6198,7 @@ static  void thumbA8(uint32_t opcode)
 {
   uint8_t regist = (opcode >> 8) & 7;
   bus.reg[regist].I = bus.reg[13].I + ((opcode&255)<<2);
-  clockTicks = 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks = 1 + codeTicksAccess(BITS_16);
 }
 
 /* ADD SP, Imm */
@@ -6265,7 +6208,7 @@ static  void thumbB0(uint32_t opcode)
   if(opcode & 0x80)
     offset = -offset;
   bus.reg[13].I += offset;
-  clockTicks = 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks = 1 + codeTicksAccess(BITS_16);
 }
 
 /* Push and pop /////////////////////////////////////////////////////////// */
@@ -6292,13 +6235,12 @@ static  void thumbB4(uint32_t opcode)
   int count;
   uint32_t temp;
   uint32_t address;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   count = 0;
   temp = bus.reg[13].I - 4 * cpuBitsSet[opcode & 0xff];
   address = temp & 0xFFFFFFFC;
   PUSH_LOOP;
-  clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks += 1 + codeTicksAccess(BITS_16);
   bus.reg[13].I = temp;
 }
 
@@ -6308,8 +6250,7 @@ static  void thumbB5(uint32_t opcode)
   int count;
   uint32_t temp;
   uint32_t address;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   count = 0;
   temp = bus.reg[13].I - 4 - 4 * cpuBitsSet[opcode & 0xff];
   address = temp & 0xFFFFFFFC;
@@ -6318,7 +6259,7 @@ static  void thumbB5(uint32_t opcode)
     /* LR push (bit 8 of opcode -> r14); single-reg form of the loop body */
     STM_STORE_ONE(14);
   }
-  clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks += 1 + codeTicksAccess(BITS_16);
   bus.reg[13].I = temp;
 }
 
@@ -6328,14 +6269,13 @@ static  void thumbBC(uint32_t opcode)
   int count;
   uint32_t address;
   uint32_t temp;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   count = 0;
   address = bus.reg[13].I & 0xFFFFFFFC;
   temp = bus.reg[13].I + 4*cpuBitsSet[opcode & 0xFF];
   POP_LOOP;
   bus.reg[13].I = temp;
-  clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks += 2 + codeTicksAccess(BITS_16);
 }
 
 /* POP {Rlist, PC} */
@@ -6345,8 +6285,7 @@ static  void thumbBD(uint32_t opcode)
   uint32_t address;
   uint32_t temp;
   int dataticks_value;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   count = 0;
   address = bus.reg[13].I & 0xFFFFFFFC;
   temp = bus.reg[13].I + 4 + 4*cpuBitsSet[opcode & 0xFF];
@@ -6364,7 +6303,7 @@ static  void thumbBD(uint32_t opcode)
   bus.reg[13].I = temp;
   THUMB_PREFETCH;
   bus.busPrefetchCount = 0;
-  clockTicks += 3 + (codeTicksAccess(bus.armNextPC, BITS_16) << 1);
+  clockTicks += 3 + (codeTicksAccess(BITS_16) << 1);
 }
 
 /* Load/store multiple //////////////////////////////////////////////////// */
@@ -6406,14 +6345,13 @@ static  void thumbC0(uint32_t opcode)
   uint32_t temp;
   int count;
   uint8_t regist = (opcode >> 8) & 7;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   address = bus.reg[regist].I & 0xFFFFFFFC;
   temp = bus.reg[regist].I + 4*cpuBitsSet[opcode & 0xff];
   count = 0;
   /* store */
   THUMB_STM_LOOP(regist);
-  clockTicks += 1 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks += 1 + codeTicksAccess(BITS_16);
 }
 
 /* LDM R0~R7!, {Rlist} */
@@ -6423,221 +6361,133 @@ static  void thumbC8(uint32_t opcode)
   uint32_t temp;
   int count;
   uint8_t regist = (opcode >> 8) & 7;
-  if (bus.busPrefetchCount == 0)
-    bus.busPrefetch = bus.busPrefetchEnable;
+  bus.busPrefetch = bus.busPrefetchCount == 0 && bus.busPrefetchEnable;
   address = bus.reg[regist].I & 0xFFFFFFFC;
   temp = bus.reg[regist].I + 4*cpuBitsSet[opcode & 0xFF];
   count = 0;
   /* load */
   THUMB_LDM_LOOP;
-  clockTicks += 2 + codeTicksAccess(bus.armNextPC, BITS_16);
+  clockTicks += 2 + codeTicksAccess(BITS_16);
   if(!(opcode & (1<<regist)))
     bus.reg[regist].I = temp;
 }
 
 /* Conditional branches /////////////////////////////////////////////////// */
 
-/* BEQ offset */
-static  void thumbD0(uint32_t opcode)
+/* If they are not taken they take the time of the fetch only */
+static void thumbBranch(uint32_t opcode)
 {
 #if !USE_TWEAK_SPEEDHACK
 	clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 #endif
-	if(Z_FLAG)
-	{
-		bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-		bus.armNextPC = bus.reg[15].I;
-		bus.reg[15].I += 2;
-		THUMB_PREFETCH;
+	bus.reg[15].I += ((int8_t)(opcode & 0xFF)) * 2;
+	bus.armNextPC = bus.reg[15].I;
+	bus.reg[15].I += 2;
+	THUMB_PREFETCH;
 #if USE_TWEAK_SPEEDHACK
-		clockTicks = 30;
+	clockTicks = 30;
 #else
-        clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
+	clockTicks += codeTicksAccessSeq16() + codeTicksAccess(BITS_16) + 2;
 #endif
-		bus.busPrefetchCount=0;
-	}
+	bus.busPrefetchCount = 0;
+}
+
+/* BEQ offset */
+static  void thumbD0(uint32_t opcode)
+{
+	if(Z_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BNE offset */
 static  void thumbD1(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!Z_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!Z_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BCS offset */
 static  void thumbD2(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(C_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(C_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BCC offset */
 static  void thumbD3(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!C_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!C_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BMI offset */
 static  void thumbD4(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(N_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(N_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BPL offset */
 static  void thumbD5(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!N_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!N_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BVS offset */
 static  void thumbD6(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(V_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BVC offset */
 static  void thumbD7(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!V_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BHI offset */
 static  void thumbD8(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(C_FLAG && !Z_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(C_FLAG && !Z_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BLS offset */
 static  void thumbD9(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!C_FLAG || Z_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!C_FLAG || Z_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BGE offset */
 static  void thumbDA(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(N_FLAG == V_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(N_FLAG == V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BLT offset */
 static  void thumbDB(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(N_FLAG != V_FLAG) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(N_FLAG != V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BGT offset */
 static  void thumbDC(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(!Z_FLAG && (N_FLAG == V_FLAG)) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(!Z_FLAG && N_FLAG == V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* BLE offset */
 static  void thumbDD(uint32_t opcode)
 {
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
-  if(Z_FLAG || (N_FLAG != V_FLAG)) {
-    bus.reg[15].I += ((int8_t)(opcode & 0xFF)) << 1;
-    bus.armNextPC = bus.reg[15].I;
-    bus.reg[15].I += 2;
-    THUMB_PREFETCH;
-    clockTicks += codeTicksAccessSeq16(bus.armNextPC) + codeTicksAccess(bus.armNextPC, BITS_16) + 2;
-    bus.busPrefetchCount=0;
-  }
+	if(Z_FLAG || N_FLAG != V_FLAG)
+		thumbBranch(opcode);
 }
 
 /* SWI, B, BL ///////////////////////////////////////////////////////////// */
@@ -6669,7 +6519,6 @@ static  void thumbF0(uint32_t opcode)
 {
   int offset = (opcode & 0x7FF);
   bus.reg[14].I = bus.reg[15].I + (offset << 12);
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 }
 
 /* BLL #offset (backward) */
@@ -6677,7 +6526,6 @@ static  void thumbF4(uint32_t opcode)
 {
   int offset = (opcode & 0x7FF);
   bus.reg[14].I = bus.reg[15].I + ((offset << 12) | 0xFF800000);
-  clockTicks = CLOCKTICKS_UPDATE_TYPE16;
 }
 
 /* BLH #offset */
@@ -6835,53 +6683,33 @@ static insnfunc_t thumbInsnTable[1024] =
 /* Wrapper routine (execution loop) /////////////////////////////////////// */
 
 
-static int thumbExecute (void)
+static void thumbExecute(void)
 {
-   int ct    = 0;
-   bool test = false;
+	cpuLoopEnd = cpuNextEvent;
 
-   CACHE_PREFETCH(clockTicks);
+	do
+	{
+		const uint32_t opcode = cpuPrefetch0;
+		uint32_t pc;
+		int ticks;
 
-   do
-   {
-      uint32_t opcode;
-      uint32_t oldArmNextPC;
-      clockTicks = 0;
+		cpuMasterCodeCheck();
 
-#if USE_CHEATS
-      cpuMasterCodeCheck();
-#endif
+		cpuPrefetch0 = cpuPrefetch1;
+		pc = bus.reg[15].I;
+		bus.armNextPC = pc;
+		pc += 2;
+		bus.reg[15].I = pc;
+		cpuPrefetch1 = CODE_READ16(pc);
 
+		clockTicks = 0;
+		(*thumbInsnTable[opcode >> 6])(opcode);
 
-      opcode = cpuPrefetch[0];
-      cpuPrefetch[0] = cpuPrefetch[1];
-
-      bus.busPrefetch = false;
-
-      oldArmNextPC = bus.armNextPC;
-
-      bus.armNextPC = bus.reg[15].I;
-      bus.reg[15].I += 2;
-      THUMB_PREFETCH_NEXT;
-
-      (*thumbInsnTable[opcode>>6])(opcode);
-
-      ct = clockTicks;
-
-      if (ct < 0)
-         return 0;
-
-      /*/ better pipelining */
-      if (ct==0)
-         clockTicks = codeTicksAccessSeq16(oldArmNextPC) + 1;
-
-      cpuTotalTicks += clockTicks;
-
-
-      test = cpuTotalTicks < cpuNextEvent && !armState && !holdState;
-   }while (test);
-
-   return 1;
+		ticks = clockTicks;
+		if (ticks == 0)
+			ticks = CLOCKTICKS_UPDATE_TYPE16;
+		cpuTotalTicks += ticks;
+	} while (cpuTotalTicks < cpuLoopEnd);
 }
 
 /*============================================================
@@ -9439,7 +9267,7 @@ void CPUCheckDMA(int reason, int dmamask)
 			if(DM0CNT_H & 0x4000)
 			{
 				{ uint16_t _v = (io_registers[REG_IF]) | (0x0100); io_registers[REG_IF] = _v; UPDATE_REG(0x202, _v); }
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			}
 
 			if(((DM0CNT_H >> 5) & 3) == 3) {
@@ -9477,7 +9305,7 @@ void CPUCheckDMA(int reason, int dmamask)
 
 			if(DM1CNT_H & 0x4000) {
 				{ uint16_t _v = (io_registers[REG_IF]) | (0x0200); io_registers[REG_IF] = _v; UPDATE_REG(0x202, _v); }
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			}
 
 			if(((DM1CNT_H >> 5) & 3) == 3) {
@@ -9515,7 +9343,7 @@ void CPUCheckDMA(int reason, int dmamask)
 
 			if(DM2CNT_H & 0x4000) {
 				{ uint16_t _v = (io_registers[REG_IF]) | (0x0400); io_registers[REG_IF] = _v; UPDATE_REG(0x202, _v); }
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			}
 
 			if(((DM2CNT_H >> 5) & 3) == 3) {
@@ -9543,7 +9371,7 @@ void CPUCheckDMA(int reason, int dmamask)
 					DM3CNT_H & 0x0400);
 			if(DM3CNT_H & 0x4000) {
 				{ uint16_t _v = (io_registers[REG_IF]) | (0x0800); io_registers[REG_IF] = _v; UPDATE_REG(0x202, _v); }
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			}
 
 			if(((DM3CNT_H >> 5) & 3) == 3) {
@@ -9880,7 +9708,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x102:
 			timer0Value = value;
 			timerOnOffDelay|=1;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x104:
 			timer1Reload = value;
@@ -9888,7 +9716,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x106:
 			timer1Value = value;
 			timerOnOffDelay|=2;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x108:
 			timer2Reload = value;
@@ -9896,7 +9724,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x10A:
 			timer2Value = value;
 			timerOnOffDelay|=4;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x10C:
 			timer3Reload = value;
@@ -9904,7 +9732,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x10E:
 			timer3Value = value;
 			timerOnOffDelay|=8;
-			cpuNextEvent = cpuTotalTicks;
+			CPU_BREAK_LOOP();
 			break;
 		case 0x130:
 			{ uint16_t _v = (io_registers[REG_P1]) | ((value & 0x3FF)); io_registers[REG_P1] = _v; UPDATE_REG(0x130, _v); }
@@ -9915,7 +9743,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x200:
 			{ uint16_t _v = value & 0x3FFF; io_registers[REG_IE] = _v; UPDATE_REG(0x200, _v); }
 			if ((io_registers[REG_IME] & 1) && (io_registers[REG_IF] & io_registers[REG_IE]) && armIrqEnable)
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			break;
 		case 0x202:
 			{ uint16_t _v = (io_registers[REG_IF]) ^ ((value & io_registers[REG_IF])); io_registers[REG_IF] = _v; UPDATE_REG(0x202, _v); }
@@ -9967,7 +9795,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 		case 0x208:
 			{ uint16_t _v = value & 1; io_registers[REG_IME] = _v; UPDATE_REG(0x208, _v); }
 			if ((io_registers[REG_IME] & 1) && (io_registers[REG_IF] & io_registers[REG_IE]) && armIrqEnable)
-				cpuNextEvent = cpuTotalTicks;
+				CPU_BREAK_LOOP();
 			break;
 		case 0x300:
 			if(value != 0)
@@ -10449,15 +10277,9 @@ void CPULoop (void)
 		if(!holdState)
 		{
 			if(armState)
-			{
-				if (!armExecute())
-					return;
-			}
+				armExecute();
 			else
-			{
-				if (!thumbExecute())
-					return;
-			}
+				thumbExecute();
 			clockTicks = 0;
 		}
 		else
