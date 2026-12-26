@@ -213,12 +213,6 @@ static void hardware_reset(void)
 		uint32_t gfxinwin_ver[2];
 
 		uint16_t io_registers[0x200];
-		uint32_t line_obj[240];
-		uint32_t line_objwin[240];
-		int lineOBJpixleft[128];
-		int obj_left[4];
-		int obj_right[4];
-		bool obj_semi;
 		bool gfxInWin[2][240];
 
 #if defined(MSB_FIRST) || defined(PER_FRAME_BATCHED)
@@ -233,8 +227,6 @@ static void hardware_reset(void)
 		uint16_t oam_native[0x200];
 #endif
 
-		bool draw_objwin;
-		bool draw_sprites;
 		uint16_t mosaic;
 		uint16_t bldmod;
 		uint16_t layers;
@@ -291,18 +283,11 @@ static void hardware_reset(void)
 	#define RENDERER_BG3Y_H renderer_ctx.bg3y_h
 
 	#define RENDERER_PALETTE paletteRAM
-	#define RENDERER_OAM oam
 
-	#define RENDERER_LINE_OBJ renderer_ctx.line_obj
-	#define RENDERER_LINE_OBJWIN renderer_ctx.line_objwin
 	#define RENDERER_IO_REGISTERS renderer_ctx.io_registers
 	#define RENDERER_MOSAIC renderer_ctx.mosaic
 	#define RENDERER_BLDMOD renderer_ctx.bldmod
 	#define RENDERER_GRAPHICS_LAYERS renderer_ctx.layers
-	#define RENDERER_LINE_OBJ_PIX_LEFT renderer_ctx.lineOBJpixleft
-	#define RENDERER_OBJ_LEFT renderer_ctx.obj_left
-	#define RENDERER_OBJ_RIGHT renderer_ctx.obj_right
-	#define RENDERER_OBJ_SEMI renderer_ctx.obj_semi
 	#define RENDERER_GFX_IN_WIN renderer_ctx.gfxInWin
 
 	#define RENDERER_R_VCOUNT renderer_ctx.vcount
@@ -346,16 +331,9 @@ static void hardware_reset(void)
 
 	#define RENDERER_PALETTE paletteRAM
 	#define RENDERER_IO_REGISTERS io_registers
-	#define RENDERER_LINE_OBJ line_obj
-	#define RENDERER_LINE_OBJWIN line_objwin
-	#define RENDERER_OAM oam
 	#define RENDERER_MOSAIC MOSAIC
 	#define RENDERER_BLDMOD BLDMOD
 	#define RENDERER_GRAPHICS_LAYERS graphics.layerEnable
-	#define RENDERER_LINE_OBJ_PIX_LEFT lineOBJpixleft
-	#define RENDERER_OBJ_LEFT lineOBJleft
-	#define RENDERER_OBJ_RIGHT lineOBJright
-	#define RENDERER_OBJ_SEMI lineOBJsemi
 	#define RENDERER_GFX_IN_WIN gfxInWin
 
 	#define RENDERER_R_VCOUNT (RENDERER_IO_REGISTERS[REG_VCOUNT])
@@ -671,16 +649,6 @@ static int clockTicks;
 
 static int romSize = 0x2000000;
 static bool gfxInWin[2][240];
-static int lineOBJpixleft[128];
-#if !THREADED_RENDERER
-static uint32_t line_obj[240];
-static uint32_t line_objwin[240];
-/* The part of the line with objects of each priority, and whether any is
- * semi-transparent */
-static int lineOBJleft[4];
-static int lineOBJright[4];
-static bool lineOBJsemi;
-#endif
 uint64_t joy = 0;
 
 static int gfxBG2Changed = 0;
@@ -7468,895 +7436,374 @@ static void gfxDrawAffineScreen(int layer, int renderer_idx, int mode,
 		1 << layer);
 }
 
-/* Starts the line of objects, without any */
-static void gfxClearSprites(int renderer_idx)
+/* Width and height of the objects of each shape and size. Shape 3 is prohibited:
+ * it is taken as the smallest of shape 1. */
+static const uint8_t obj_sizes[4][4][2] = {
+	{ {  8,  8 }, { 16, 16 }, { 32, 32 }, { 64, 64 } },
+	{ { 16,  8 }, { 32,  8 }, { 32, 16 }, { 64, 32 } },
+	{ {  8, 16 }, {  8, 32 }, { 16, 32 }, { 32, 64 } },
+	{ { 16,  8 }, { 16,  8 }, { 16,  8 }, { 16,  8 } }
+};
+
+/* The objects of a line */
+typedef struct
 {
+	uint32_t pixels[240];    /* Color, 0x10000 if semi-transparent, and the
+	                          * priority << 25. Bit 31 is set without any. */
+	uint8_t window[240];     /* Whether it is in the object window */
+	uint32_t blocks[4];      /* For each priority, a bit for each 8 pixels, set if
+	                          * they can have objects of it. Without any object
+	                          * pixels has nothing at all. */
+	bool semi;               /* Whether there are semi-transparent ones */
+} obj_line;
+
+/* What the part of an object in a line needs to be drawn */
+typedef struct
+{
+	uint32_t *pixels;        /* The line of objects */
+	uint8_t *window;         /* The line of the object window */
+	const uint16_t *palette;
+	uint32_t prio;           /* The priority << 25, and 0x10000 if semi-transparent */
+	int left;                /* Where the object starts: from -127 to 239 */
+	int start;               /* The part of it to draw, in the line */
+	int end;
+	uint32_t width;
+	uint32_t height;
+	uint32_t tile;           /* Offset of the first tile in VRAM of objects, */
+	uint32_t pitch;          /* and from each row of tiles to the next one */
+	uint32_t row;            /* The line in the object: not in rotated ones */
+	bool flip;
+	int x;                   /* Rotated ones: where the first pixel is, */
+	int y;                   /* in 1/256 of a pixel */
+	int dx;
+	int dy;
+} obj_pos;
+
+#define OBJ_VRAM(offset) (&vram[0x10000 + ((offset) & 0x7FFF)])
+
+/* Draws a pixel in the line of objects, or in the object window. Objects come
+ * from the first to the last one, so one with the same priority as the pixel is
+ * below it. Transparent pixels give their priority to the object behind them:
+ * behind is not set when there is none that it could change. */
+static FORCE_INLINE void objPixel(const int window, const int behind,
+	const obj_pos *obj, int x, uint32_t color)
+{
+	if(window)
+	{
+		if(color)
+			obj->window[x] = 1;
+	}
+	else if(color)
+	{
+		if(obj->prio < (obj->pixels[x] & 0xFE000000))
+			obj->pixels[x] = obj->palette[color] | obj->prio;
+	}
+	else if(behind)
+	{
+		const uint32_t pixel = obj->pixels[x];
+		if((obj->prio >> 25) < ((pixel >> 25) & 3))
+			obj->pixels[x] = (pixel & 0xF9FFFFFF) | obj->prio;
+	}
+}
+
+#define OBJ_PIXEL(n, shift, mask) \
+	objPixel(window, behind, obj, x + (n), (pixels >> (shift)) & (mask))
+
+static FORCE_INLINE void drawObjRow(const int window, const int behind,
+	const int bpp8, const obj_pos *obj)
+{
+	const uint32_t last = (obj->width >> 3) - 1;
+	const uint32_t row = obj->tile + (obj->row >> 3) * obj->pitch +
+		(obj->row & 7) * (bpp8 ? 8 : 4);
+	const int start = obj->start;
+	const int end = obj->end;
+	const bool flip = obj->flip;
+	uint32_t column = (uint32_t)(start - obj->left) >> 3;
+	int x = obj->left + (int)(column << 3);
 	int i;
-	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	memset(RENDERER_LINE_OBJ, -1, 240 * sizeof(uint32_t));
-	for(i = 0; i < 4; i++)
+	for(; x < end; column++, x += 8)
 	{
-		RENDERER_OBJ_LEFT[i] = 240;
-		RENDERER_OBJ_RIGHT[i] = 0;
-	}
-	RENDERER_OBJ_SEMI = false;
-}
+		const uint8_t *data = OBJ_VRAM(row +
+			(flip ? last - column : column) * (bpp8 ? 64 : 32));
+		const bool whole = x >= start && x + 8 <= end;
 
-/* Notes where an object is, which can go around from 511 to 0. */
-static void gfxNoteSprite(int renderer_idx, uint32_t a0, uint32_t a2, int sx, int width)
-{
-	const int priority = (a2 >> 10) & 3;
-	int left = sx;
-	int right = sx + width;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	if(right > 512)
-	{
-		if(sx >= 240)
-			right -= 512;
-		left = 0;
-	}
-	if(right > 240)
-		right = 240;
-	if(left < RENDERER_OBJ_LEFT[priority])
-		RENDERER_OBJ_LEFT[priority] = left;
-	if(right > RENDERER_OBJ_RIGHT[priority])
-		RENDERER_OBJ_RIGHT[priority] = right;
-	if((a0 & 0x0c00) == 0x0400)
-		RENDERER_OBJ_SEMI = true;
-}
-
-/* lineOBJpix is used to keep track of the drawn OBJs
-   and to stop drawing them if the 'maximum number of OBJ per line'
-   has been reached. */
-
-static void gfxDrawSprites (int renderer_idx)
-{
-	uint16_t * sprites;
-	uint16_t * spritePalette;
-	int mosaicY;
-	int mosaicX;
-	unsigned lineOBJpix, m;
-	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	lineOBJpix = (RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x20) ? 954 : 1226;
-	m = 0;
-
-	sprites = OAM_U16;
-	spritePalette = &PAL_U16[256];
-	mosaicY = ((RENDERER_MOSAIC & 0xF000)>>12) + 1;
-	mosaicX = ((RENDERER_MOSAIC & 0xF00)>>8) + 1;
-	{
-		uint32_t x;
-		for(x = 0; x < 128; x++)
-	{
-		uint16_t a0val;
-		uint32_t sizeX;
-		uint32_t sizeY;
-		int sy;
-		int sx;
-		uint16_t a0 = *sprites++;
-		uint16_t a1 = *sprites++;
-		uint16_t a2 = *sprites++;
-		++sprites;
-
-		RENDERER_LINE_OBJ_PIX_LEFT[x]=lineOBJpix;
-
-		lineOBJpix-=2;
-		if (lineOBJpix<=0)
-			return;
-
-		if ((a0 & 0x0c00) == 0x0c00)
-			a0 &=0xF3FF;
-
-		a0val = a0>>14;
-
-		if (a0val == 3)
+		if(bpp8)
 		{
-			a0 &= 0x3FFF;
-			a1 &= 0x3FFF;
-		}
+			uint32_t pixels = READ32LE(flip ? &data[4] : &data[0]);
+			uint32_t pixels2 = READ32LE(flip ? &data[0] : &data[4]);
 
-		sizeX = 8<<(a1>>14);
-		sizeY = sizeX;
-
-
-		if (a0val & 1)
-		{
-#ifdef BRANCHLESS_GBA_GFX
-			sizeX <<= isel(-(sizeX & (~31u)), 1, 0);
-			sizeY >>= isel(-(sizeY>8), 0, 1);
-#else
-			if (sizeX<32)
-				sizeX<<=1;
-			if (sizeY>8)
-				sizeY>>=1;
-#endif
-		}
-		else if (a0val & 2)
-		{
-#ifdef BRANCHLESS_GBA_GFX
-			sizeX >>= isel(-(sizeX > 8), 0, 1);
-			sizeY <<= isel(-(sizeY & (~31u)), 1, 0);
-#else
-			if (sizeX > 8)
-				sizeX >>= 1;
-			if (sizeY < 32)
-				sizeY <<= 1;
-#endif
-
-		}
-
-
-		sy = (a0 & 255);
-		sx = (a1 & 0x1FF);
-
-		/* computes ticks used by OBJ-WIN if OBJWIN is enabled */
-		if (((a0 & 0x0c00) == 0x0800) && (RENDERER_R_DISPCNT_OBJ_Window_Display))
-		{
-			if ((a0 & 0x0300) == 0x0300)
+			if(!behind && !(pixels | pixels2))
+				continue;
+			if(whole)
 			{
-				sizeX<<=1;
-				sizeY<<=1;
-			}
-
-#ifdef BRANCHLESS_GBA_GFX
-			sy -= isel(256 - sy - sizeY, 0, 256);
-			sx -= isel(512 - sx - sizeX, 0, 512);
-#else
-			if((sy+sizeY) > 256)
-				sy -= 256;
-			if ((sx+sizeX)> 512)
-				sx -= 512;
-#endif
-
-			if (sx < 0)
-			{
-				sizeX+=sx;
-				sx = 0;
-			}
-			else if ((sx+sizeX)>240)
-				sizeX=240-sx;
-
-			if ((RENDERER_R_VCOUNT>=sy) && (RENDERER_R_VCOUNT<sy+sizeY) && (sx<240))
-			{
-				lineOBJpix -= (sizeX-2);
-
-				if (a0 & 0x0100)
-					lineOBJpix -= (10+sizeX);
-			}
-			continue;
-		}
-
-		/* else ignores OBJ-WIN if OBJWIN is disabled, and ignored disabled OBJ */
-		else if(((a0 & 0x0c00) == 0x0800) || ((a0 & 0x0300) == 0x0200))
-			continue;
-
-		if(a0 & 0x0100)
-		{
-			int t;
-			uint32_t fieldX = sizeX;
-			uint32_t fieldY = sizeY;
-			if(a0 & 0x0200)
-			{
-				fieldX <<= 1;
-				fieldY <<= 1;
-			}
-			if((sy+fieldY) > 256)
-				sy -= 256;
-			t = RENDERER_R_VCOUNT - sy;
-			if((unsigned)(t) < fieldY)
-			{
-				uint32_t startpix = 0;
-				if ((sx+fieldX)> 512)
-					startpix=512-sx;
-
-				if (lineOBJpix && ((sx < 240) || startpix))
+				if(flip)
 				{
-					int rot;
-					uint16_t * OAM;
-					int dx;
-					int dmx;
-					int dy;
-					int dmy;
-					int realX;
-					int realY;
-					uint32_t prio;
-					int c;
-					lineOBJpix-=8;
-					rot = (((a1 >> 9) & 0x1F) << 4);
-					OAM = OAM_U16;
-					dx = (int)(int16_t)OAM[3 + rot];
-					dmx = (int)(int16_t)OAM[7 + rot];
-					dy = (int)(int16_t)OAM[11 + rot];
-					dmy = (int)(int16_t)OAM[15 + rot];
-
-					if(a0 & 0x1000)
-						t -= (t % mosaicY);
-
-					realX = ((sizeX) << 7) - (fieldX >> 1)*dx + ((t - (fieldY>>1))* dmx);
-					realY = ((sizeY) << 7) - (fieldX >> 1)*dy + ((t - (fieldY>>1))* dmy);
-
-					prio = (((a2 >> 10) & 3) << 25) | ((a0 & 0x0c00)<<6);
-
-					c = (a2 & 0x3FF);
-					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
-						continue;
-					gfxNoteSprite(renderer_idx, a0, a2, sx, fieldX);
-
-					if(a0 & 0x2000)
-					{
-						int inc = 32;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 2;
-						else
-							c &= 0x3FE;
-						{
-							uint32_t x;
-							for(x = 0; x < fieldX; x++)
-						{
-							unsigned xxx;
-							unsigned yyy;
-							if (x >= startpix)
-								lineOBJpix-=2;
-							xxx = realX >> 8;
-							yyy = realY >> 8;
-							if(xxx < sizeX && yyy < sizeY && sx < 240)
-							{
-
-								uint32_t color = vram[0x10000 + ((((c + (yyy>>3) * inc)<<5)
-								+ ((yyy & 7)<<3) + ((xxx >> 3)<<6) + (xxx & 7))&0x7FFF)];
-
-								if ((color==0) && (((prio >> 25)&3) < ((RENDERER_LINE_OBJ[sx]>>25)&3)))
-								{
-									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
-								{
-									RENDERER_LINE_OBJ[sx] = spritePalette[color] | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-
-								if ((a0 & 0x1000) && ((m+1) == mosaicX))
-									m = 0;
-							}
-							sx = (sx+1)&511;
-							realX += dx;
-							realY += dy;
-						}
-						}
-					}
-					else
-					{
-						int palette;
-						int inc = 32;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 3;
-						palette = (a2 >> 8) & 0xF0;
-						{
-							uint32_t x;
-							for(x = 0; x < fieldX; ++x)
-						{
-							unsigned xxx;
-							unsigned yyy;
-							if (x >= startpix)
-								lineOBJpix-=2;
-							xxx = realX >> 8;
-							yyy = realY >> 8;
-							if(xxx < sizeX && yyy < sizeY && sx < 240)
-							{
-
-								uint32_t color = vram[0x10000 + ((((c + (yyy>>3) * inc)<<5)
-											+ ((yyy & 7)<<2) + ((xxx >> 3)<<5)
-											+ ((xxx & 7)>>1))&0x7FFF)];
-								if(xxx & 1)
-									color >>= 4;
-								else
-									color &= 0x0F;
-
-								if ((color==0) && (((prio >> 25)&3) <
-											((RENDERER_LINE_OBJ[sx]>>25)&3)))
-								{
-									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
-								{
-									RENDERER_LINE_OBJ[sx] = spritePalette[palette+color] | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-							}
-							if((a0 & 0x1000) && m)
-							{
-								if (++m==mosaicX)
-									m=0;
-							}
-
-							sx = (sx+1)&511;
-							realX += dx;
-							realY += dy;
-
-						}
-						}
-					}
+					OBJ_PIXEL(0, 24, 0xFF); OBJ_PIXEL(1, 16, 0xFF);
+					OBJ_PIXEL(2,  8, 0xFF); OBJ_PIXEL(3,  0, 0xFF);
+					pixels = pixels2;
+					OBJ_PIXEL(4, 24, 0xFF); OBJ_PIXEL(5, 16, 0xFF);
+					OBJ_PIXEL(6,  8, 0xFF); OBJ_PIXEL(7,  0, 0xFF);
 				}
+				else
+				{
+					OBJ_PIXEL(0,  0, 0xFF); OBJ_PIXEL(1,  8, 0xFF);
+					OBJ_PIXEL(2, 16, 0xFF); OBJ_PIXEL(3, 24, 0xFF);
+					pixels = pixels2;
+					OBJ_PIXEL(4,  0, 0xFF); OBJ_PIXEL(5,  8, 0xFF);
+					OBJ_PIXEL(6, 16, 0xFF); OBJ_PIXEL(7, 24, 0xFF);
+				}
+				continue;
 			}
+			for(i = 0; i < 8; i++)
+				if(x + i >= start && x + i < end)
+					objPixel(window, behind, obj, x + i, data[flip ? 7 - i : i]);
 		}
 		else
 		{
-			int t;
-			if(sy+sizeY > 256)
-				sy -= 256;
-			t = RENDERER_R_VCOUNT - sy;
-			if((unsigned)(t) < sizeY)
+			const uint32_t pixels = READ32LE(data);
+
+			if(!behind && !pixels)
+				continue;
+			if(whole)
 			{
-				uint32_t startpix = 0;
-				if ((sx+sizeX)> 512)
-					startpix=512-sx;
-
-				if((sx < 240) || startpix)
+				if(flip)
 				{
-					int c;
-					int inc;
-					int xxx;
-					lineOBJpix+=2;
-
-					if(a1 & 0x2000)
-						t = sizeY - t - 1;
-
-					c = (a2 & 0x3FF);
-					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
-						continue;
-					gfxNoteSprite(renderer_idx, a0, a2, sx, sizeX);
-
-					inc = 32;
-					xxx = 0;
-					if(a1 & 0x1000)
-						xxx = sizeX-1;
-
-					if(a0 & 0x1000)
-						t -= (t % mosaicY);
-
-					if(a0 & 0x2000)
-					{
-						int address;
-						uint32_t prio;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 2;
-						else
-							c &= 0x3FE;
-
-						address = 0x10000 + ((((c+ (t>>3) * inc) << 5)
-									+ ((t & 7) << 3) + ((xxx>>3)<<6) + (xxx & 7)) & 0x7FFF);
-
-						if(a1 & 0x1000)
-							xxx = 7;
-						prio = (((a2 >> 10) & 3) << 25) | ((a0 & 0x0c00)<<6);
-
-						{
-							uint32_t xx;
-							for(xx = 0; xx < sizeX; xx++)
-						{
-							if (xx >= startpix)
-								--lineOBJpix;
-							if(sx < 240)
-							{
-								uint8_t color = vram[address];
-								if ((color==0) && (((prio >> 25)&3) <
-											((RENDERER_LINE_OBJ[sx]>>25)&3)))
-								{
-									RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-								else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
-								{
-									RENDERER_LINE_OBJ[sx] = spritePalette[color] | prio;
-									if((a0 & 0x1000) && m)
-										RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-								}
-
-								if ((a0 & 0x1000) && ((m+1) == mosaicX))
-									m = 0;
-							}
-
-							sx = (sx+1) & 511;
-							if(a1 & 0x1000)
-							{
-								--address;
-								if(--xxx == -1)
-								{
-									address -= 56;
-									xxx = 7;
-								}
-								if(address < 0x10000)
-									address += 0x8000;
-							}
-							else
-							{
-								++address;
-								if(++xxx == 8)
-								{
-									address += 56;
-									xxx = 0;
-								}
-								if(address > 0x17fff)
-									address -= 0x8000;
-							}
-						}
-						}
-					}
-					else
-					{
-						int address;
-						uint32_t prio;
-						int palette;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 3;
-
-						address = 0x10000 + ((((c + (t>>3) * inc)<<5)
-									+ ((t & 7)<<2) + ((xxx>>3)<<5) + ((xxx & 7) >> 1))&0x7FFF);
-
-						prio = (((a2 >> 10) & 3) << 25) | ((a0 & 0x0c00)<<6);
-						palette = (a2 >> 8) & 0xF0;
-						if(a1 & 0x1000)
-						{
-							int xx;
-							xxx = 7;
-							xx = sizeX - 1;
-							do
-							{
-								if (xx >= (int)(startpix))
-									--lineOBJpix;
-								/*if (lineOBJpix<0) */
-								/*  continue; */
-								if(sx < 240)
-								{
-									uint8_t color = vram[address];
-									if(xx & 1)
-										color >>= 4;
-									else
-										color &= 0x0F;
-
-									if ((color==0) && (((prio >> 25)&3) <
-												((RENDERER_LINE_OBJ[sx]>>25)&3)))
-									{
-										RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
-										if((a0 & 0x1000) && m)
-											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-									}
-									else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
-									{
-										RENDERER_LINE_OBJ[sx] = spritePalette[palette + color] | prio;
-										if((a0 & 0x1000) && m)
-											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-									}
-								}
-
-								if ((a0 & 0x1000) && ((m+1) == mosaicX))
-									m=0;
-
-								sx = (sx+1) & 511;
-								if(!(xx & 1))
-									--address;
-								if(--xxx == -1)
-								{
-									xxx = 7;
-									address -= 28;
-								}
-								if(address < 0x10000)
-									address += 0x8000;
-							}while(--xx >= 0);
-						}
-						else
-						{
-							{
-								uint32_t xx;
-								for(xx = 0; xx < sizeX; ++xx)
-							{
-								if (xx >= startpix)
-									--lineOBJpix;
-								/*if (lineOBJpix<0) */
-								/*  continue; */
-								if(sx < 240)
-								{
-									uint8_t color = vram[address];
-									if(xx & 1)
-										color >>= 4;
-									else
-										color &= 0x0F;
-
-									if ((color==0) && (((prio >> 25)&3) <
-												((RENDERER_LINE_OBJ[sx]>>25)&3)))
-									{
-										RENDERER_LINE_OBJ[sx] = (RENDERER_LINE_OBJ[sx] & 0xF9FFFFFF) | prio;
-										if((a0 & 0x1000) && m)
-											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-									}
-									else if((color) && (prio < (RENDERER_LINE_OBJ[sx]&0xFF000000)))
-									{
-										RENDERER_LINE_OBJ[sx] = spritePalette[palette + color] | prio;
-										if((a0 & 0x1000) && m)
-											RENDERER_LINE_OBJ[sx]=(RENDERER_LINE_OBJ[sx-1] & 0xF9FFFFFF) | prio;
-
-									}
-								}
-								if ((a0 & 0x1000) && ((m+1) == mosaicX))
-									m=0;
-
-								sx = (sx+1) & 511;
-								if(xx & 1)
-									++address;
-								if(++xxx == 8)
-								{
-									address += 28;
-									xxx = 0;
-								}
-								if(address > 0x17fff)
-									address -= 0x8000;
-							}
-							}
-						}
-					}
+					OBJ_PIXEL(0, 28, 0xF); OBJ_PIXEL(1, 24, 0xF);
+					OBJ_PIXEL(2, 20, 0xF); OBJ_PIXEL(3, 16, 0xF);
+					OBJ_PIXEL(4, 12, 0xF); OBJ_PIXEL(5,  8, 0xF);
+					OBJ_PIXEL(6,  4, 0xF); OBJ_PIXEL(7,  0, 0xF);
 				}
+				else
+				{
+					OBJ_PIXEL(0,  0, 0xF); OBJ_PIXEL(1,  4, 0xF);
+					OBJ_PIXEL(2,  8, 0xF); OBJ_PIXEL(3, 12, 0xF);
+					OBJ_PIXEL(4, 16, 0xF); OBJ_PIXEL(5, 20, 0xF);
+					OBJ_PIXEL(6, 24, 0xF); OBJ_PIXEL(7, 28, 0xF);
+				}
+				continue;
 			}
+			for(i = 0; i < 8; i++)
+				if(x + i >= start && x + i < end)
+					OBJ_PIXEL(i, (flip ? 7 - i : i) * 4, 0xF);
 		}
-	}
 	}
 }
 
-static void gfxDrawOBJWin (int renderer_idx)
+/* An object with rotation and scaling */
+static FORCE_INLINE void drawObjAffine(const int window, const int behind,
+	const int bpp8, const obj_pos *obj)
 {
-	uint16_t * sprites;
+	const uint32_t width = obj->width;
+	const uint32_t height = obj->height;
+	const int dx = obj->dx;
+	const int dy = obj->dy;
+	const int end = obj->end;
+	int x = obj->start;
+	int at_x = obj->x + (x - obj->left) * dx;
+	int at_y = obj->y + (x - obj->left) * dy;
+
+	for(; x < end; x++, at_x += dx, at_y += dy)
+	{
+		const uint32_t px = (uint32_t)(at_x >> 8);
+		const uint32_t py = (uint32_t)(at_y >> 8);
+		uint32_t tile;
+		uint32_t color;
+
+		if(px >= width || py >= height)
+			continue;
+		tile = obj->tile + (py >> 3) * obj->pitch;
+		if(bpp8)
+			color = *OBJ_VRAM(tile + (px >> 3) * 64 + (py & 7) * 8 + (px & 7));
+		else
+		{
+			color = *OBJ_VRAM(tile + (px >> 3) * 32 + (py & 7) * 4 + ((px & 7) >> 1));
+			color = (px & 1) ? color >> 4 : color & 0xF;
+		}
+		objPixel(window, behind, obj, x, color);
+	}
+}
+
+/* at is copied, for the compiler to know that drawing does not change it */
+#define DRAW_OBJ(window, behind, bpp8) \
+static void drawObj##window##behind##bpp8(const obj_pos *at, bool affine) \
+{ \
+	const obj_pos obj = *at; \
+	if(affine) \
+		drawObjAffine(window, behind, bpp8, &obj); \
+	else \
+		drawObjRow(window, behind, bpp8, &obj); \
+}
+
+DRAW_OBJ(0, 0, 0)
+DRAW_OBJ(0, 0, 1)
+DRAW_OBJ(0, 1, 0)
+DRAW_OBJ(0, 1, 1)
+DRAW_OBJ(1, 0, 0)
+DRAW_OBJ(1, 0, 1)
+
+typedef void (*draw_obj_t)(const obj_pos *at, bool affine);
+
+/* Normal ones, those with others behind, and the object window */
+static const draw_obj_t drawObj[3][2] = {
+	{ drawObj000, drawObj001 },
+	{ drawObj010, drawObj011 },
+	{ drawObj100, drawObj101 }
+};
+
+/* Draws the objects of a line, and the object window if it is enabled. budget is
+ * the time left to draw objects in the line: only the window is limited by it. */
+static void gfxDrawSprites(int renderer_idx, obj_line *line)
+{
+	const uint16_t *oam_entry;
+	uint32_t control;
+	uint32_t vcount;
+	uint32_t lowest = 0;     /* 1 + the lowest priority so far */
+	bool windows;
+	int budget;
+	uint32_t mosaicY;
+	int i;
+	obj_pos obj;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	sprites = OAM_U16;
-	{
-		int x;
-		for(x = 0; x < 128 ; x++)
-	{
-		uint16_t a0val;
-		int sizeX;
-		int sizeY;
-		int sy;
-		int lineOBJpix = RENDERER_LINE_OBJ_PIX_LEFT[x];
-		uint16_t a0 = *sprites++;
-		uint16_t a1 = *sprites++;
-		uint16_t a2 = *sprites++;
-		sprites++;
+	control = RENDERER_IO_REGISTERS[REG_DISPCNT];
+	vcount = RENDERER_R_VCOUNT;
+	windows = RENDERER_R_DISPCNT_OBJ_Window_Display != 0;
+	budget = (control & 0x20) ? 954 : 1226;
+	mosaicY = ((RENDERER_MOSAIC >> 12) & 0xF) + 1;
 
-		if (lineOBJpix<=0)
-			return;
+	memset(line->blocks, 0, sizeof(line->blocks));
+	line->semi = false;
+	if(!(RENDERER_GRAPHICS_LAYERS & 0x1000))
+		return;
+	if(windows)
+		memset(line->window, 0, sizeof(line->window));
 
-		/* ignores non OBJ-WIN and disabled OBJ-WIN */
-		if(((a0 & 0x0c00) != 0x0800) || ((a0 & 0x0300) == 0x0200))
+	obj.pixels = line->pixels;
+	obj.window = line->window;
+
+	oam_entry = OAM_U16;
+	for(i = 0; i < 128; i++, oam_entry += 4)
+	{
+		const uint32_t a0 = oam_entry[0];
+		const uint32_t mode = (a0 >> 10) & 3;
+		const uint32_t top = a0 & 0xFF;
+		const uint32_t twice = (a0 >> 9) & 1;
+		const uint8_t *size;
+		uint32_t a1, a2;
+		uint32_t row;
+		uint32_t field_width, field_height;
+		uint32_t bpp8;
+		bool affine;
+		int cost;
+
+		/* twice without rotation disables the object */
+		if((a0 & 0x0300) == 0x0200)
+		{
+			budget -= 2;
 			continue;
-
-		a0val = a0>>14;
-
-		if ((a0 & 0x0c00) == 0x0c00)
-			a0 &=0xF3FF;
-
-		if (a0val == 3)
-		{
-			a0 &= 0x3FFF;
-			a1 &= 0x3FFF;
 		}
 
-		sizeX = 8<<(a1>>14);
-		sizeY = sizeX;
-
-		if (a0val & 1)
+		/* Most of the others are not in the line */
+		a1 = oam_entry[1];
+		size = obj_sizes[a0 >> 14][a1 >> 14];
+		field_height = (uint32_t)size[1] << twice;
+		row = vcount - top;
+		if(top + field_height > 256)
+			row += 256;
+		if(row >= field_height || (mode == 2 && !windows))
 		{
-#ifdef BRANCHLESS_GBA_GFX
-			sizeX <<= isel(-(sizeX & (~31u)), 1, 0);
-			sizeY >>= isel(-(sizeY>8), 0, 1);
-#else
-			if (sizeX<32)
-				sizeX<<=1;
-			if (sizeY>8)
-				sizeY>>=1;
-#endif
-		}
-		else if (a0val & 2)
-		{
-#ifdef BRANCHLESS_GBA_GFX
-			sizeX >>= isel(-(sizeX>8), 0, 1);
-			sizeY <<= isel(-(sizeY & (~31u)), 1, 0);
-#else
-			if (sizeX>8)
-				sizeX>>=1;
-			if (sizeY<32)
-				sizeY<<=1;
-#endif
-
+			budget -= 2;
+			continue;
 		}
 
-		sy = (a0 & 255);
-
-		if(a0 & 0x0100)
+		field_width = (uint32_t)size[0] << twice;
+		obj.left = a1 & 0x1FF;
+		if(obj.left + (int)field_width > 512)
+			obj.left -= 512;
+		if(obj.left >= 240)
 		{
-			int t;
-			int fieldX = sizeX;
-			int fieldY = sizeY;
-			if(a0 & 0x0200)
-			{
-				fieldX <<= 1;
-				fieldY <<= 1;
-			}
-			if((sy+fieldY) > 256)
-				sy -= 256;
-			t = RENDERER_R_VCOUNT - sy;
-			if((t >= 0) && (t < fieldY))
-			{
-				int sx = (a1 & 0x1FF);
-				int startpix = 0;
-				if ((sx+fieldX)> 512)
-					startpix=512-sx;
+			budget -= 2;
+			continue;
+		}
 
-				if((sx < 240) || startpix)
-				{
-					int rot;
-					uint16_t * OAM;
-					int dx;
-					int dmx;
-					int dy;
-					int dmy;
-					int realX;
-					int realY;
-					int c;
-					int inc;
-					bool condition1;
-					lineOBJpix-=8;
-					/* int t2 = t - (fieldY >> 1); */
-					rot = (a1 >> 9) & 0x1F;
-					OAM = OAM_U16;
-					dx = OAM[3 + (rot << 4)];
-					if(dx & 0x8000)
-						dx |= 0xFFFF8000;
-					dmx = OAM[7 + (rot << 4)];
-					if(dmx & 0x8000)
-						dmx |= 0xFFFF8000;
-					dy = OAM[11 + (rot << 4)];
-					if(dy & 0x8000)
-						dy |= 0xFFFF8000;
-					dmy = OAM[15 + (rot << 4)];
-					if(dmy & 0x8000)
-						dmy |= 0xFFFF8000;
+		affine = (a0 & 0x0100) != 0;
+		a2 = oam_entry[2];
+		obj.width = size[0];
+		obj.height = size[1];
+		obj.start = obj.left < 0 ? 0 : obj.left;
+		obj.end = obj.left + (int)field_width;
+		cost = obj.end - obj.start;
+		if(obj.end > 240)
+			obj.end = 240;
 
-					realX = ((sizeX) << 7) - (fieldX >> 1)*dx - (fieldY>>1)*dmx
-						+ t * dmx;
-					realY = ((sizeY) << 7) - (fieldX >> 1)*dy - (fieldY>>1)*dmy
-						+ t * dmy;
+		if((control & 7) > 2 && (a2 & 0x3FF) < 512)
+		{
+			budget -= affine ? 10 : 0;
+			continue;
+		}
 
-					c = (a2 & 0x3FF);
-					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
-						continue;
+		bpp8 = (a0 >> 13) & 1;
+		obj.tile = (a2 & ((bpp8 && !(control & 0x40)) ? 0x3FE : 0x3FF)) * 32;
+		obj.pitch = (control & 0x40) ? obj.width * (bpp8 ? 8 : 4) : 1024;
 
-					inc = 32;
-					condition1 = a0 & 0x2000;
+		if(affine)
+		{
+			const uint16_t *matrix = &OAM_U16[((a1 >> 9) & 0x1F) * 16];
+			const int middle = (int)(field_width >> 1);
+			int from_middle;
 
-					if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-						inc = sizeX >> 3;
-
-					{
-						int x;
-						for(x = 0; x < fieldX; x++)
-					{
-						int xxx;
-						int yyy;
-						bool cont = true;
-						if (x >= startpix)
-							lineOBJpix-=2;
-						if (lineOBJpix<0)
-							continue;
-						xxx = realX >> 8;
-						yyy = realY >> 8;
-
-						if(xxx < 0 || xxx >= sizeX || yyy < 0 || yyy >= sizeY || sx >= 240)
-							cont = false;
-
-						if(cont)
-						{
-							uint32_t color;
-							if(condition1)
-								color = vram[0x10000 + ((((c + (yyy>>3) * inc)<<5)
-											+ ((yyy & 7)<<3) + ((xxx >> 3)<<6) +
-											(xxx & 7))&0x7fff)];
-							else
-							{
-								color = vram[0x10000 + ((((c + (yyy>>3) * inc)<<5)
-											+ ((yyy & 7)<<2) + ((xxx >> 3)<<5) +
-											((xxx & 7)>>1))&0x7fff)];
-								if(xxx & 1)
-									color >>= 4;
-								else
-									color &= 0x0F;
-							}
-
-							if(color)
-								RENDERER_LINE_OBJWIN[sx] = 1;
-						}
-						sx = (sx+1)&511;
-						realX += dx;
-						realY += dy;
-					}
-					}
-				}
-			}
+			if((a0 & 0x1000) && mode != 2)
+				row -= row % mosaicY;
+			from_middle = (int)row - (int)(field_height >> 1);
+			obj.dx = (int16_t)matrix[3];
+			obj.dy = (int16_t)matrix[11];
+			obj.x = (int)(obj.width << 7) - middle * obj.dx +
+				from_middle * (int16_t)matrix[7];
+			obj.y = (int)(obj.height << 7) - middle * obj.dy +
+				from_middle * (int16_t)matrix[15];
 		}
 		else
 		{
-			int t;
-			if((sy+sizeY) > 256)
-				sy -= 256;
-			t = RENDERER_R_VCOUNT - sy;
-			if((t >= 0) && (t < sizeY))
-			{
-				int sx = (a1 & 0x1FF);
-				int startpix = 0;
-				if ((sx+sizeX)> 512)
-					startpix=512-sx;
-
-				if((sx < 240) || startpix)
-				{
-					int c;
-					lineOBJpix+=2;
-					if(a1 & 0x2000)
-						t = sizeY - t - 1;
-					c = (a2 & 0x3FF);
-					if(RENDERER_R_DISPCNT_Video_Mode > 2 && (c < 512))
-						continue;
-					if(a0 & 0x2000)
-					{
-int xxx;
-int address;
-
-						int inc = 32;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 2;
-						else
-							c &= 0x3FE;
-
-						xxx = 0;
-						if(a1 & 0x1000)
-							xxx = sizeX-1;
-						address = 0x10000 + ((((c+ (t>>3) * inc) << 5)
-									+ ((t & 7) << 3) + ((xxx>>3)<<6) + (xxx & 7))&0x7fff);
-						if(a1 & 0x1000)
-							xxx = 7;
-						{
-							int xx;
-							for(xx = 0; xx < sizeX; xx++)
-						{
-							if (xx >= startpix)
-								lineOBJpix--;
-							if (lineOBJpix<0)
-								continue;
-							if(sx < 240)
-							{
-								uint8_t color = vram[address];
-								if(color)
-									RENDERER_LINE_OBJWIN[sx] = 1;
-							}
-
-							sx = (sx+1) & 511;
-							if(a1 & 0x1000) {
-								xxx--;
-								address--;
-								if(xxx == -1) {
-									address -= 56;
-									xxx = 7;
-								}
-								if(address < 0x10000)
-									address += 0x8000;
-							} else {
-								xxx++;
-								address++;
-								if(xxx == 8) {
-									address += 56;
-									xxx = 0;
-								}
-								if(address > 0x17fff)
-									address -= 0x8000;
-							}
-						}
-						}
-					}
-					else
-					{
-						int xxx;
-						int address;
-						int inc = 32;
-						if(RENDERER_IO_REGISTERS[REG_DISPCNT] & 0x40)
-							inc = sizeX >> 3;
-						xxx = 0;
-						if(a1 & 0x1000)
-							xxx = sizeX - 1;
-						address = 0x10000 + ((((c + (t>>3) * inc)<<5)
-									+ ((t & 7)<<2) + ((xxx>>3)<<5) + ((xxx & 7) >> 1))&0x7fff);
-						/* uint32_t prio = (((a2 >> 10) & 3) << 25) | ((a0 & 0x0c00)<<6); */
-						/* int palette = (a2 >> 8) & 0xF0; */
-						if(a1 & 0x1000)
-						{
-							xxx = 7;
-							{
-								int xx;
-								for(xx = sizeX - 1; xx >= 0; xx--)
-							{
-								if (xx >= startpix)
-									lineOBJpix--;
-								if (lineOBJpix<0)
-									continue;
-								if(sx < 240)
-								{
-									uint8_t color = vram[address];
-									if(xx & 1)
-										color = (color >> 4);
-									else
-										color &= 0x0F;
-
-									if(color)
-										RENDERER_LINE_OBJWIN[sx] = 1;
-								}
-								sx = (sx+1) & 511;
-								xxx--;
-								if(!(xx & 1))
-									address--;
-								if(xxx == -1) {
-									xxx = 7;
-									address -= 28;
-								}
-								if(address < 0x10000)
-									address += 0x8000;
-							}
-							}
-						}
-						else
-						{
-							{
-								int xx;
-								for(xx = 0; xx < sizeX; xx++)
-							{
-								if (xx >= startpix)
-									lineOBJpix--;
-								if (lineOBJpix<0)
-									continue;
-								if(sx < 240)
-								{
-									uint8_t color = vram[address];
-									if(xx & 1)
-										color = (color >> 4);
-									else
-										color &= 0x0F;
-
-									if(color)
-										RENDERER_LINE_OBJWIN[sx] = 1;
-								}
-								sx = (sx+1) & 511;
-								xxx++;
-								if(xx & 1)
-									address++;
-								if(xxx == 8) {
-									address += 28;
-									xxx = 0;
-								}
-								if(address > 0x17fff)
-									address -= 0x8000;
-							}
-							}
-						}
-					}
-				}
-			}
+			if(a1 & 0x2000)
+				row = obj.height - 1 - row;
+			if((a0 & 0x1000) && mode != 2)
+				row -= row % mosaicY;
+			obj.row = row;
+			obj.flip = (a1 & 0x1000) != 0;
 		}
-	}
+
+		if(mode == 2)
+		{
+			/* Stops where the time ends */
+			const int most = affine ? (budget - 8) / 2 : budget + 2;
+			if(budget > 0 && most > 0)
+			{
+				if(obj.end > obj.start + most)
+					obj.end = obj.start + most;
+				drawObj[2][bpp8](&obj, affine);
+			}
+			if(cost > 240 - obj.start)
+				cost = 240 - obj.start;
+		}
+		else
+		{
+			const uint32_t priority = (a2 >> 10) & 3;
+
+			if(!lowest)
+				memset(line->pixels, -1, sizeof(line->pixels));
+			line->blocks[priority] |= (2u << ((obj.end - 1) >> 3)) -
+				(1u << (obj.start >> 3));
+			if(mode == 1)
+				line->semi = true;
+
+			obj.palette = &PAL_U16[bpp8 ? 256 : 256 + (a2 >> 12) * 16];
+			obj.prio = (priority << 25) | (mode == 1 ? 0x10000 : 0);
+			drawObj[lowest > priority + 1][bpp8](&obj, affine);
+			if(lowest < priority + 1)
+				lowest = priority + 1;
+		}
+		budget -= affine ? 10 + cost * 2 : cost;
 	}
 }
 
@@ -9105,15 +8552,23 @@ void ThreadedRendererStop(void)
 
 /* Paints the pixels of the line of objects that have a priority */
 static FORCE_INLINE void mixObjects(const int save, const int windows,
-	mix_line *mix, const uint32_t *pixels, uint32_t priority, int x, int end,
-	uint32_t bits)
+	mix_line *mix, const obj_line *obj, uint32_t priority, uint32_t bits)
 {
-	for(; x < end; x++)
+	uint32_t blocks = obj->blocks[priority];
+	uint32_t x;
+	uint32_t end;
+
+	for(end = 8; blocks; blocks >>= 1, end += 8)
 	{
-		const uint32_t pixel = pixels[x];
-		if((pixel >> 25) == priority)
-			mixPixel(save, windows, mix, x, (pixel & 0xFFFF) | bits |
-				((pixel & 0x10000) ? MIX_SEMI : 0), LayerMask_OBJ);
+		if(!(blocks & 1))
+			continue;
+		for(x = end - 8; x < end; x++)
+		{
+			const uint32_t pixel = obj->pixels[x];
+			if((pixel >> 25) == priority)
+				mixPixel(save, windows, mix, x, (pixel & 0xFFFF) | bits |
+					((pixel & 0x10000) ? MIX_SEMI : 0), LayerMask_OBJ);
+		}
 	}
 }
 
@@ -9127,7 +8582,8 @@ static bool inWindowY(uint32_t vcount, uint32_t v)
 
 /* Works out what windows enable in each pixel. The first one that has it
  * counts: window 0, window 1, the object window, and the outside. */
-static void gfxDrawWindows(int renderer_idx, uint8_t *mask)
+static void gfxDrawWindows(int renderer_idx, const uint8_t *obj_window,
+	uint8_t *mask)
 {
 	int x;
 	INIT_RENDERER_CONTEXT(renderer_idx);
@@ -9138,7 +8594,7 @@ static void gfxDrawWindows(int renderer_idx, uint8_t *mask)
 	{
 		const uint8_t inside = RENDERER_R_WIN_OBJ_Mask;
 		for(x = 0; x < 240; x++)
-			if(!(RENDERER_LINE_OBJWIN[x] & 0x80000000))
+			if(obj_window[x])
 				mask[x] = inside;
 	}
 
@@ -9194,8 +8650,6 @@ static FORCE_INLINE void mixEffects(const int effect, const int windows,
 	}
 }
 
-/* Draws an affine background or a bitmap to its line. If the layer is off,
- * its position does not change. */
 /*
 Draws a line of any mode. type is 0 without effects nor windows, 1 with effects
 and 2 with windows.
@@ -9221,13 +8675,15 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	bool semi;
 	int priority, layer, x;
 	mix_line mix;
+	obj_line obj;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
 	lineMix = GET_LINE_MIX;
 	layers = (RENDERER_GRAPHICS_LAYERS >> 8) & mode_layers[mode];
 	affine = layers & mode_affine[mode];
 	effect = type ? RENDERER_R_BLDCNT_Color_Special_Effect : SpecialEffect_None;
-	semi = RENDERER_OBJ_SEMI;
+	gfxDrawSprites(renderer_idx, &obj);
+	semi = obj.semi;
 
 	for(layer = 0; layer < 6; layer++)
 	{
@@ -9240,7 +8696,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	}
 
 	if(windows)
-		gfxDrawWindows(renderer_idx, mix.mask);
+		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
 
 	backdrop = PAL_U16[0] | bits[5];
 	for(x = 0; x < 240; x++)
@@ -9269,20 +8725,16 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 					bits[layer]);
 		}
 
-		x = RENDERER_OBJ_LEFT[priority];
-		if(x < RENDERER_OBJ_RIGHT[priority])
+		if(obj.blocks[priority])
 		{
 			save = semi || (effect == SpecialEffect_Alpha_Blending &&
 				(targets & LayerMask_OBJ) != 0);
 			if(save)
-				mixObjects(1, windows, &mix, RENDERER_LINE_OBJ, priority,
-					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
+				mixObjects(1, windows, &mix, &obj, priority, bits[Layer_OBJ]);
 			else if(windows)
-				mixObjects(0, 1, &mix, RENDERER_LINE_OBJ, priority,
-					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
+				mixObjects(0, 1, &mix, &obj, priority, bits[Layer_OBJ]);
 			else
-				mixObjects(0, 0, &mix, RENDERER_LINE_OBJ, priority,
-					x, RENDERER_OBJ_RIGHT[priority], bits[Layer_OBJ]);
+				mixObjects(0, 0, &mix, &obj, priority, bits[Layer_OBJ]);
 		}
 	}
 
@@ -9325,14 +8777,6 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 static INLINE void renderer_process_line(int renderer_idx)
 {
 	INIT_RENDERER_CONTEXT(renderer_idx);
-
-	gfxClearSprites(renderer_idx);
-	if(renderer_ctx.draw_sprites) gfxDrawSprites(renderer_idx);
-
-	if(renderer_ctx.renderfunc_type == 2) {
-		memset(RENDERER_LINE_OBJWIN, -1, 240 * sizeof(uint32_t));
-		if(renderer_ctx.draw_objwin) gfxDrawOBJWin(renderer_idx);
-	}
 
 	gfxDrawLine(renderer_idx, renderer_ctx.renderfunc_mode, renderer_ctx.renderfunc_type);
 
@@ -9400,8 +8844,6 @@ static void postRender() {
 	int u;
 
 	int video_mode = R_DISPCNT_Video_Mode;
-	bool draw_objwin = (graphics.layerEnable & 0x9000) == 0x9000;
-	bool draw_sprites = R_DISPCNT_Screen_Display_OBJ;
 	/* INIT_RENDERER_CONTEXT expands to a declaration in threaded mode and to a
 	 * no-op expression in non-threaded mode; in C89 it must come BEFORE any
 	 * statement (the spin-wait below) so the decl-after-statement rule is
@@ -9421,8 +8863,6 @@ static void postRender() {
 
 	renderer_ctx.renderfunc_mode = renderfunc_mode;
 	renderer_ctx.renderfunc_type = renderfunc_type;
-	renderer_ctx.draw_objwin = draw_objwin;
-	renderer_ctx.draw_sprites = draw_sprites;
 	renderer_ctx.layers = graphics.layerEnable;
 	renderer_ctx.mosaic = MOSAIC;
 	renderer_ctx.bldmod = BLDMOD;
@@ -11088,8 +10528,6 @@ updateLoop:
 						}
 #endif
 #else
-						bool draw_objwin = (graphics.layerEnable & 0x9000) == 0x9000;
-						bool draw_sprites = R_DISPCNT_Screen_Display_OBJ;
 
 #ifdef MSB_FIRST
 						/* §5b/C: sync host-endian palette + OAM shadows once
@@ -11099,14 +10537,6 @@ updateLoop:
 						palette_native_sync(palette_native);
 						oam_native_sync(oam_native);
 #endif
-
-						gfxClearSprites(0);
-						if(draw_sprites) gfxDrawSprites(0);
-
-						if(renderfunc_type == 2) {
-							memset(RENDERER_LINE_OBJWIN, -1, 240 * sizeof(uint32_t));	/* erase all OBJ Win */
-							if(draw_objwin) gfxDrawOBJWin(0);
-						}
 
 						gfxDrawLine(0, renderfunc_mode, renderfunc_type);
 #endif
