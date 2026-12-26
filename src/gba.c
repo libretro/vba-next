@@ -8369,8 +8369,10 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t bits[6];
 	uint32_t targets = 0;
 	uint16_t *lineMix;
+	uint32_t brightness;
 	bool semi;
 	bool mixed;
+	bool fade;
 	int priority, layer, x;
 	mix_line mix;
 	obj_line obj;
@@ -8389,6 +8391,10 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	layers = (RENDERER_GRAPHICS_LAYERS >> 8) & mode_layers[mode];
 	affine = layers & mode_affine[mode];
 	effect = type ? RENDERER_R_BLDCNT_Color_Special_Effect : SpecialEffect_None;
+	brightness = coeff[RENDERER_COLY & 0x1F];
+	/* Programs leave these on, with nothing to change */
+	if(effect >= SpecialEffect_Brightness_Increase && brightness == 0)
+		effect = SpecialEffect_None;
 	gfxDrawSprites(renderer_idx, &obj);
 	semi = obj.semi;
 
@@ -8406,7 +8412,10 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
 
 	mix.line = lineMix;
-	mixed = semi || targets;
+	/* If the brightness of all that is there changes, it does after painting */
+	fade = effect >= SpecialEffect_Brightness_Increase && !windows && !semi &&
+		(~targets & (layers | LayerMask_OBJ | (1 << 5))) == 0;
+	mixed = semi || (targets && !fade);
 	backdrop = PAL_U16[0] | bits[5];
 	if(mixed)
 	{
@@ -8460,7 +8469,6 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	{
 		const uint32_t blend_a = coeff[RENDERER_COLEV & 0x1F];
 		const uint32_t blend_b = coeff[(RENDERER_COLEV >> 8) & 0x1F];
-		const uint32_t brightness = coeff[RENDERER_COLY & 0x1F];
 
 		switch(effect)
 		{
@@ -8490,6 +8498,16 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	}
 	else
 	{
+		if(fade && effect == SpecialEffect_Brightness_Increase)
+		{
+			for(x = 0; x < 240; x++)
+				lineMix[x] = (uint16_t)gfxIncreaseBrightness(lineMix[x], brightness);
+		}
+		else if(fade)
+		{
+			for(x = 0; x < 240; x++)
+				lineMix[x] = (uint16_t)gfxDecreaseBrightness(lineMix[x], brightness);
+		}
 		for(x = 0; x < 240; x++)
 			lineMix[x] = CONVERT_COLOR(lineMix[x]);
 	}
