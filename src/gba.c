@@ -2979,6 +2979,7 @@ static void armUnknownInsn(uint32_t opcode)
     }                                                   \
     if (shift & 0x1F) {                         \
         uint32_t v = rm;                                     \
+        shift &= 0x1F;                                       \
         C_OUT = (v >> (shift - 1)) & 1 ? true : false;  \
         value = ((v << (32 - shift)) |                  \
                  (v >> shift));                         \
@@ -5738,7 +5739,7 @@ static  void thumb41_3(uint32_t opcode)
   uint32_t val = value;
   if(val) {
     value = value & 0x1f;
-    if(val == 0) {
+    if(value == 0) {
       C_FLAG = (bus.reg[dest].I & 0x80000000 ? true : false);
     } else {
       ROR_RD_RS;

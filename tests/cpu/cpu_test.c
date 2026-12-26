@@ -150,6 +150,26 @@ int main(void)
    result("subs, Thumb", check_flags(0x1A40, false, true, false));
    result("sbcs, Thumb", check_flags(0x4188, false, true, true));
 
+   /* movs r0,r0,ror r1 and ror r0,r1: only the low 5 bits rotate */
+   ok = 1;
+   for (thumb = 0; thumb < 2; thumb++)
+      for (i = 1; i < 256; i++)
+      {
+         const uint32_t bits = i & 31;
+         const uint32_t res = bits ?
+            (0x80000F01 >> bits) | (0x80000F01u << (32 - bits)) : 0x80000F01;
+         if (thumb)
+            WRITE16LE(internalRAM, 0x41C8);
+         else
+            WRITE32LE(internalRAM, 0xE1B00170);
+         bus.reg[0].I = 0x80000F01;
+         bus.reg[1].I = i;
+         start(CODE, !thumb);
+         run(1);
+         ok = ok && bus.reg[0].I == res && (C_FLAG != 0) == (res >> 31);
+      }
+   result("rotations by a register", ok);
+
    for (i = 0; i < 4; i++)
       WRITE16LE(&internalRAM[i * 2], from_thumb[i]);
    for (i = 0; i < 3; i++)
