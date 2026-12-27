@@ -505,9 +505,15 @@ static uint8_t biosProtected[4];
 static uint8_t cpuBitsSet[256];
 
 static void CPUSwitchMode(int mode, bool saveState, bool breakLoop);
-static bool N_FLAG = 0;
+/* N and Z are not worked out for each result, as few of them are looked at: these
+ * are the result. It is the same one in both, but not for what sets the flags in
+ * some other way. */
+static uint32_t resultN = 0;     /* N is bit 31 */
+static uint32_t resultZ = 1;     /* Z is set if this is 0 */
+#define N_FLAG (resultN >> 31)
+#define Z_FLAG (resultZ == 0)
+#define SET_NZ(result) (resultN = resultZ = (result))
 static bool C_FLAG = 0;
-static bool Z_FLAG = 0;
 static bool V_FLAG = 0;
 static bool armState = true;
 static bool armIrqEnable = true;
@@ -2399,7 +2405,8 @@ static void BIOS_SoftReset (void)
 	CPU_SWITCH_LOOP();
 	armMode = 0x1F;
 	armIrqEnable = false;
-	C_FLAG = V_FLAG = N_FLAG = Z_FLAG = false;
+	C_FLAG = V_FLAG = false;
+	SET_NZ(1);
 	bus.reg[13].I = 0x03007F00;
 	bus.reg[14].I = 0x00000000;
 	bus.reg[16].I = 0x00000000;
@@ -2646,8 +2653,8 @@ static void CPUUpdateFlags(bool breakLoop)
 	uint32_t CPSR = bus.reg[16].I;
 	const bool wasArm = armState;
 
-	N_FLAG = (CPSR & 0x80000000) ? true: false;
-	Z_FLAG = (CPSR & 0x40000000) ? true: false;
+	resultN = CPSR;
+	resultZ = ~CPSR & 0x40000000;
 	C_FLAG = (CPSR & 0x20000000) ? true: false;
 	V_FLAG = (CPSR & 0x10000000) ? true: false;
 	armState = (CPSR & 0x20) ? false : true;
@@ -2843,28 +2850,23 @@ static int armUnknownInsn(uint32_t opcode)
 /* C core */
 
 #define C_SETCOND_LOGICAL \
-    N_FLAG = IS_NEG(res);             \
-    Z_FLAG = (res == 0) ? true : false;                 \
+    SET_NZ(res);                 \
     C_FLAG = C_OUT;
 #define C_SETCOND_ADD \
-    N_FLAG = IS_NEG(res);             \
-    Z_FLAG = (res == 0) ? true : false;                 \
+    SET_NZ(res);                 \
     V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
     C_FLAG = ADD_CARRY(lhs, rhs, res);
 #define C_SETCOND_SUB \
-    N_FLAG = IS_NEG(res);             \
-    Z_FLAG = (res == 0) ? true : false;                 \
+    SET_NZ(res);                 \
     V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
     C_FLAG = SUB_CARRY(lhs, rhs, res);
 
 #define C_SETCOND_ADC \
-    N_FLAG = IS_NEG(res);             \
-    Z_FLAG = (res == 0) ? true : false;                 \
+    SET_NZ(res);                 \
     V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
     C_FLAG = ADC_CARRY(lhs, rhs, res);
 #define C_SETCOND_SBC \
-    N_FLAG = IS_NEG(res);             \
-    Z_FLAG = (res == 0) ? true : false;                 \
+    SET_NZ(res);                 \
     V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
     C_FLAG = SBC_CARRY(lhs, rhs, res);
 
@@ -3216,13 +3218,12 @@ static int armUnknownInsn(uint32_t opcode)
 #endif
 #ifndef SETCOND_MUL
  #define SETCOND_MUL \
-     N_FLAG = ((int32_t)bus.reg[dest].I < 0) ? true : false;    \
-     Z_FLAG = bus.reg[dest].I ? false : true;
+     SET_NZ(bus.reg[dest].I);
 #endif
 #ifndef SETCOND_MULL
  #define SETCOND_MULL \
-     N_FLAG = IS_NEG(bus.reg[dest].I);\
-     Z_FLAG = bus.reg[dest].I || bus.reg[acc].I ? false : true;
+     resultN = bus.reg[dest].I;\
+     resultZ = bus.reg[dest].I | bus.reg[acc].I;
 #endif
 
 #ifndef ROR_IMM_MSR
@@ -5124,8 +5125,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = bus.reg[N].I;\
      uint32_t res = lhs + rhs;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5138,8 +5138,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = N;\
      uint32_t res = lhs + rhs;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5156,8 +5155,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = (opcode & 255);\
      uint32_t res = lhs + rhs;\
      bus.reg[(d)].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5169,8 +5167,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t lhs = bus.reg[dest].I;\
      uint32_t rhs = value;\
      uint32_t res = lhs + rhs;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      ADDCARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5183,8 +5180,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = value;\
      uint32_t res = lhs + rhs + (uint32_t)C_FLAG;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      C_FLAG = ADC_CARRY(lhs, rhs, res);\
      ADDOVERFLOW(lhs, rhs, res);\
    }
@@ -5197,8 +5193,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = bus.reg[N].I;\
      uint32_t res = lhs - rhs;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5211,8 +5206,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = N;\
      uint32_t res = lhs - rhs;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5228,8 +5222,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = (opcode & 255);\
      uint32_t res = lhs - rhs;\
      bus.reg[(d)].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5240,8 +5233,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t val;\
 	 val = (opcode & 255);\
      bus.reg[d].I = val;\
-     N_FLAG = false;\
-     Z_FLAG = (val ? false : true);\
+     SET_NZ(val);\
    }
 #endif
 #ifndef CMP_RN_O8
@@ -5250,8 +5242,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t lhs = bus.reg[(d)].I;\
      uint32_t rhs = (opcode & 255);\
      uint32_t res = lhs - rhs;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5263,8 +5254,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = value;\
      uint32_t res = lhs - rhs - !((uint32_t)C_FLAG);\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      C_FLAG = SBC_CARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5326,8 +5316,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t rhs = 0;\
      uint32_t res = rhs - lhs;\
      bus.reg[dest].I = res;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(rhs, lhs, res);\
      SUBOVERFLOW(rhs, lhs, res);\
    }
@@ -5338,8 +5327,7 @@ static  int thumbUnknownInsn(uint32_t opcode)
      uint32_t lhs = bus.reg[dest].I;\
      uint32_t rhs = value;\
      uint32_t res = lhs - rhs;\
-     Z_FLAG = (res == 0) ? true : false;\
-     N_FLAG = IS_NEG(res);\
+     SET_NZ(res);\
      SUBCARRY(lhs, rhs, res);\
      SUBOVERFLOW(lhs, rhs, res);\
    }
@@ -5351,16 +5339,14 @@ static  int thumbUnknownInsn(uint32_t opcode)
   uint32_t value;\
   OP(N);\
   bus.reg[dest].I = value;\
-  N_FLAG = IS_NEG(value);\
-  Z_FLAG = (value ? false : true);
+  SET_NZ(value);
  #define IMM5_INSN_0(OP) \
   int dest = opcode & 0x07;\
   int source = (opcode >> 3) & 0x07;\
   uint32_t value;\
   OP;\
   bus.reg[dest].I = value;\
-  N_FLAG = IS_NEG(value);\
-  Z_FLAG = (value ? false : true);
+  SET_NZ(value);
  #define IMM5_LSL(N) \
   int shift = N;\
   LSL_RD_RM_I5;
@@ -5545,8 +5531,7 @@ static  int thumb40_0(uint32_t opcode)
   uint32_t val = (bus.reg[dest].I & bus.reg[(opcode >> 3)&7].I);
 
   /*bus.reg[dest].I &= bus.reg[(opcode >> 3)&7].I; */
-  N_FLAG = IS_NEG(val);
-  Z_FLAG = val ? false : true;
+  SET_NZ(val);
 
   bus.reg[dest].I = val;
 	return clockTicks;
@@ -5558,8 +5543,7 @@ static  int thumb40_1(uint32_t opcode)
 	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I ^= bus.reg[(opcode >> 3)&7].I;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -5582,8 +5566,7 @@ static  int thumb40_2(uint32_t opcode)
     }
     bus.reg[dest].I = value;
   }
-  N_FLAG = IS_NEG(bus.reg[dest].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
+  SET_NZ(bus.reg[dest].I);
   clockTicks = codeTicksAccess(BITS_16)+2;
 	return clockTicks;
 }
@@ -5607,8 +5590,7 @@ static  int thumb40_3(uint32_t opcode)
     }
     bus.reg[dest].I = value;
   }
-  N_FLAG = IS_NEG(bus.reg[dest].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
+  SET_NZ(bus.reg[dest].I);
   clockTicks = codeTicksAccess(BITS_16)+2;
 	return clockTicks;
 }
@@ -5634,8 +5616,7 @@ static  int thumb41_0(uint32_t opcode)
       }
     }
   }
-  N_FLAG = IS_NEG(bus.reg[dest].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
+  SET_NZ(bus.reg[dest].I);
   clockTicks = codeTicksAccess(BITS_16)+2;
 	return clockTicks;
 }
@@ -5677,8 +5658,7 @@ static  int thumb41_3(uint32_t opcode)
     }
   }
   clockTicks = codeTicksAccess(BITS_16)+2;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -5687,8 +5667,7 @@ static  int thumb42_0(uint32_t opcode)
 {
 	int clockTicks = 0;
   uint32_t value = bus.reg[opcode & 7].I & bus.reg[(opcode >> 3) & 7].I;
-  N_FLAG = IS_NEG(value);
-  Z_FLAG = value ? false : true;
+  SET_NZ(value);
 	return clockTicks;
 }
 
@@ -5728,8 +5707,7 @@ static  int thumb43_0(uint32_t opcode)
 	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I |= bus.reg[(opcode >> 3) & 7].I;
-  Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -5755,8 +5733,7 @@ static  int thumb43_1(uint32_t opcode)
     clockTicks += 3;
   bus.busPrefetchCount = (bus.busPrefetchCount<<clockTicks) | (0xFF>>(8-clockTicks));
   clockTicks += codeTicksAccess(BITS_16) + 1;
-  Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -5766,8 +5743,7 @@ static  int thumb43_2(uint32_t opcode)
 	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I &= (~bus.reg[(opcode >> 3) & 7].I);
-  Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -5777,8 +5753,7 @@ static  int thumb43_3(uint32_t opcode)
 	int clockTicks = 0;
   int dest = opcode & 7;
   bus.reg[dest].I = ~bus.reg[(opcode >> 3) & 7].I;
-  Z_FLAG = bus.reg[dest].I ? false : true;
-  N_FLAG = IS_NEG(bus.reg[dest].I);
+  SET_NZ(bus.reg[dest].I);
 	return clockTicks;
 }
 
@@ -8116,6 +8091,10 @@ uint32_t myROM[] = {
 0x03007FE0
 };
 
+/* The flags as they are in savestates */
+static bool savedN;
+static bool savedZ;
+
 static variable_desc saveGameStruct[] = {
 	{ &io_registers[REG_DISPCNT]  , sizeof(uint16_t) },
 	{ &io_registers[REG_DISPSTAT] , sizeof(uint16_t) },
@@ -8222,9 +8201,9 @@ static variable_desc saveGameStruct[] = {
 	{ &dma3Dest , sizeof(uint32_t) },
 	{ &fxOn, sizeof(bool) },
 	{ &windowOn, sizeof(bool) },
-	{ &N_FLAG , sizeof(bool) },
+	{ &savedN , sizeof(bool) },
 	{ &C_FLAG , sizeof(bool) },
-	{ &Z_FLAG , sizeof(bool) },
+	{ &savedZ , sizeof(bool) },
 	{ &V_FLAG , sizeof(bool) },
 	{ &armState , sizeof(bool) },
 	{ &armIrqEnable , sizeof(bool) },
@@ -8340,6 +8319,8 @@ unsigned CPUWriteState(uint8_t* data, unsigned size)
 	utilWriteIntMem(&data, useBios);
 	utilWriteMem(&data, &bus.reg[0], sizeof(bus.reg));
 
+	savedN = N_FLAG != 0;
+	savedZ = Z_FLAG;
 	utilWriteDataMem(&data, saveGameStruct);
 
 	utilWriteIntMem(&data, stopState);
@@ -9480,6 +9461,8 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 	utilReadMem(&bus.reg[0], &data, sizeof(bus.reg));
 
 	utilReadDataMem(&data, saveGameStruct);
+	resultN = savedN ? 0x80000000 : 0;
+	resultZ = !savedZ;
 
 	BOUNDS_CHECK(2 * sizeof(int));
 	stopState = utilReadIntMem(&data) ? true : false;
@@ -10622,7 +10605,8 @@ void CPUReset (void)
 	}
 
 	armState = true;
-	C_FLAG = V_FLAG = N_FLAG = Z_FLAG = false;
+	C_FLAG = V_FLAG = false;
+	SET_NZ(1);
 	UPDATE_REG(0x00, io_registers[REG_DISPCNT]);
 	UPDATE_REG(0x06, io_registers[REG_VCOUNT]);
 	UPDATE_REG(0x20, io_registers[REG_BG2PA]);
