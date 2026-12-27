@@ -148,7 +148,7 @@ static int skips(const uint32_t *code, int words, bool arm, int ticks)
       C_FLAG = V_FLAG = false;
       start(CODE, arm);
       idleLoops = skip != 0;
-      idleMisses = idlePause = 0;
+      idleReset();
       cpuTotalTicks = 0;
       cpuNextEvent = ticks;
       while (cpuTotalTicks < ticks)
@@ -173,6 +173,73 @@ static int skips(const uint32_t *code, int words, bool arm, int ticks)
          flags[0] != flags[1] || prefetch[0] != prefetch[1])
       return -1;
    return skipped;
+}
+
+/* The same over many events, some of which change what the loop at 0x03000000 loads,
+ * its code or its registers. */
+static bool same_over_events(bool from_rom)
+{
+   /* 1: ldrh r2, [r1];  cmp r2, r3;  add r4, r2, #1;  beq 1b;  mov r3, r2;  b 1b */
+   static const uint32_t code[] = {
+      0xE1D120B0, 0xE1520003, 0xE2824001, 0x0AFFFFFB, 0xE1A03002, 0xEAFFFFF9 };
+   uint8_t *memory = from_rom ? rom + 0x200 : internalRAM;
+   uint32_t seen[2][96][17];
+   int i, k, skip;
+
+   for (skip = 0; skip < 2; skip++)
+   {
+      idleReset();
+      idleRunning = false;
+      idleLoops = skip != 0;
+      for (i = 0; i < 6; i++)
+         WRITE32LE(&memory[i * 4], code[i]);
+      for (i = 0; i < 128; i++)
+         WRITE16LE(&workRAM[i * 2], i / 8);
+      for (i = 0; i < 15; i++)
+         bus.reg[i].I = 0;
+      bus.reg[1].I = 0x02000000;
+      SET_NZ(1);
+      C_FLAG = V_FLAG = false;
+      start(from_rom ? 0x08000200 : CODE, true);
+
+      for (k = 0; k < 96; k++)
+      {
+         cpuTotalTicks = 0;
+         cpuNextEvent = 300 + (k * 7) % 41;
+         idleCheck = true;
+         while (cpuTotalTicks < cpuNextEvent)
+         {
+            if (!(idleCheck && idleSkip()))
+               armExecute();
+            idleCheck = false;
+         }
+         for (i = 0; i < 16; i++)
+            seen[skip][k][i] = bus.reg[i].I;
+         seen[skip][k][16] = cpuTotalTicks;
+
+         switch (k % 16)
+         {
+            case 3:              /* What it waits for */
+               WRITE16LE(&workRAM[bus.reg[1].I & 0xFF], k);
+               break;
+            case 7:              /* An interrupt handler that is not as usual */
+               bus.reg[1].I = 0x02000000 + k * 2;
+               idleRunning = false;
+               break;
+            case 10:
+               if (!from_rom)    /* add r4, r2, #k */
+                  WRITE32LE(&memory[8], 0xE2824000 + k);
+               break;
+            case 13:
+               bus.reg[4].I = k;
+               idleRunning = false;
+               break;
+         }
+      }
+   }
+   idleLoops = true;
+   idleReset();
+   return memcmp(seen[0], seen[1], sizeof(seen[0])) == 0;
 }
 
 static void test_waiting(void)
@@ -204,6 +271,9 @@ static void test_waiting(void)
          skips(vcount, 3, true, 1000 + i) == 1 &&
          skips(delayed, 5, true, 1000 + i) == 1;
    result("loops that wait are skipped until the next event", ok);
+
+   result("and the same over many events",
+         same_over_events(false) && same_over_events(true));
 
    timer0On = true;
    timer0Ticks = 0x10000 << 10;

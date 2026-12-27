@@ -511,6 +511,7 @@ static bool idleCheck = true;
 /* In a program that waits now and then, also at this time */
 #define IDLE_NEVER 0x7FFFFFFF
 static int idleNext = IDLE_NEVER;
+static bool idleRunning;         /* Whether only the last loop ran since the last check */
 
 /* N and Z are not worked out for each result, as few of them are looked at: these
  * are the result. It is the same one in both, but not for what sets the flags in
@@ -9470,6 +9471,7 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 	BOUNDS_CHECK(sizeof(int));
 	utilReadIntMem(&data);
 
+	idleRunning = false;
 	BOUNDS_CHECK(sizeof(bus.reg));
 	utilReadMem(&bus.reg[0], &data, sizeof(bus.reg));
 
@@ -10495,9 +10497,13 @@ void CPUInit(const char *biosFileName, bool useBiosFile)
 	 * directly via address >> 1, which is the same mapping the lut encoded. */
 }
 
+static void idleReset(void);
+
 void CPUReset (void)
 {
 	int i;
+
+	idleReset();
 	if(gbaSaveType == 0)
 	{
 		if(eepromInUse)
@@ -10785,6 +10791,7 @@ static void CPUInterrupt(void)
 	uint32_t PC = bus.reg[15].I;
 	bool savedState = armState;
 
+	idleRunning = false;
 	if(armMode != 0x12 )
 		CPUSwitchMode(0x12, true, false);
 
@@ -10994,6 +11001,31 @@ static int idleInstruction(uint32_t opcode, uint32_t pc, uint32_t *address)
 		idleThumb(opcode, pc, address);
 }
 
+/* The last loop that waited */
+#define IDLE_MAX_LOADS 4
+
+static struct
+{
+	uint32_t first, last;    /* Its instructions */
+	uint32_t start;          /* Where the round started, 0 if there is none */
+	bool arm;
+	idle_state state;        /* There */
+	uint8_t code[IDLE_MAX_STEPS * 4];
+	int ticks;               /* Of a round, with ... */
+	uint32_t waitcnt;
+	int loads;               /* what it loaded, in words: */
+	uint32_t address[IDLE_MAX_LOADS];
+	uint32_t mask[IDLE_MAX_LOADS];
+	uint32_t value[IDLE_MAX_LOADS];
+} idleLoop;
+
+static void idleReset(void)
+{
+	idleLoop.start = 0;
+	idleRunning = false;
+	idlePause = idleMisses = 0;
+}
+
 /* Looks for a branch back to the PC or to a bit before it, with nothing up to there
  * that a loop that waits does not have. */
 static bool idleCandidate(uint32_t pc)
@@ -11013,7 +11045,13 @@ static bool idleCandidate(uint32_t pc)
 		if (!idleInstruction(opcode, at, &address))
 			return false;
 		if (target && target <= pc)
-			return pc - target < IDLE_MAX_STEPS * size;
+		{
+			idleLoop.start = 0;
+			idleLoop.first = target;
+			idleLoop.last = at;
+			idleLoop.arm = armState;
+			return at - target < IDLE_MAX_STEPS * size;
+		}
 		if (target && (armState ? (opcode >> 28) == 0x0E : (opcode >> 11) == 0x1C))
 			return false;
 	}
@@ -11022,24 +11060,99 @@ static bool idleCandidate(uint32_t pc)
 
 static void idleSave(idle_state *state)
 {
-	int i;
-	for (i = 0; i < 15; i++)
-		state->reg[i] = bus.reg[i].I;
+	memcpy(state->reg, bus.reg, sizeof(state->reg));
 	state->flags = (N_FLAG ? 8 : 0) | (Z_FLAG ? 4 : 0) | (C_FLAG ? 2 : 0) |
 		(V_FLAG ? 1 : 0);
 	state->prefetch = bus.busPrefetchCount;
 	state->prefetching = bus.busPrefetch;
 }
 
+/* Keeps what a load of the round gets, for the next event */
+static void idleKeepLoad(uint32_t opcode, uint32_t address)
+{
+	const int i = idleLoop.loads++;
+	bool word;
+
+	if (i >= IDLE_MAX_LOADS)
+		return;
+	if (armState)
+		word = ((opcode >> 26) & 3) == 1 && !(opcode & 0x00400000);
+	else
+		word = (opcode >> 12) == 4 || (opcode >> 12) == 9 ||
+			(opcode >> 11) == 0x0D || (opcode >> 9) == 0x2C;
+	idleLoop.address[i] = address & ~3U;
+	idleLoop.mask[i] = word ? 0xFFFFFFFF : 0xFFFFU << ((address & 2) * 8);
+	idleLoop.value[i] = CPUReadMemory(address & ~3U) & idleLoop.mask[i];
+}
+
+#define idleCode()     (&bus.codeMemory[idleLoop.first & bus.codeMask])
+#define idleCodeSize() (idleLoop.last - idleLoop.first + (idleLoop.arm ? 4 : 2))
+
+/* Whether a round from the same state as the last one that did not change anything
+ * would be the same */
+static bool idleSameInputs(void)
+{
+	int i;
+
+	if (idleLoop.waitcnt != READ16LE(ioMem + 0x204))
+		return false;
+	if ((idleLoop.first >> 24) < 0x08 &&         /* It can only change in RAM */
+			memcmp(idleLoop.code, idleCode(), idleCodeSize()))
+		return false;
+	for (i = 0; i < idleLoop.loads; i++)
+	{
+		if ((CPUReadMemory(idleLoop.address[i]) & idleLoop.mask[i]) != idleLoop.value[i])
+			return false;
+	}
+	return true;
+}
+
+/* Runs an instruction, if it is one that a loop that waits can have */
+enum { IDLE_STEP_NO, IDLE_STEP_DONE, IDLE_STEP_EVENT };
+
+static int idleStep(int end)
+{
+	const uint32_t opcode = cpuPrefetch0;
+	uint32_t address;
+	const int kind = idleInstruction(opcode, bus.armNextPC, &address);
+
+	if (kind == IDLE_NO)
+		return IDLE_STEP_NO;
+	if (kind == IDLE_LOAD)
+	{
+		if (!idleAddress(address))
+			return IDLE_STEP_NO;
+		idleKeepLoad(opcode, address);
+	}
+	cpuNextEvent = 0;             /* Only one instruction */
+	if (armState)
+		armExecute();
+	else
+		thumbExecute();
+	cpuNextEvent = end;
+	return (cpuTotalTicks >= end) ? IDLE_STEP_EVENT : IDLE_STEP_DONE;
+}
+
+/* Leaves out all whole rounds before the next event */
+static INLINE bool idleSkipRounds(int end, int ticks)
+{
+	cpuTotalTicks += (end - 1 - cpuTotalTicks) / ticks * ticks;
+	idlePause = idleMisses = 0;
+	idleNext = IDLE_NEVER;
+	idleRunning = idleLoop.start != 0;
+	return false;
+}
+
 /* Skips the rounds of a loop that waits, if the program is in one. This runs some of
- * them, one instruction at a time, to see that they do not change anything. Returns
+ * them, one instruction at a time, to see that they do not change anything. If it is
+ * the same loop as before, and what it loads as well, it already is known. Returns
  * whether it is time for the next event. */
 static NO_INLINE bool idleSkip(void)
 {
 	const int end = cpuNextEvent;
-	const uint32_t start = bus.armNextPC;
-	idle_state before, after;
-	int round, steps, ticks;
+	uint32_t start = bus.armNextPC;
+	idle_state states[2];
+	int round, steps, ticks, result;
 
 	idleNext = IDLE_NEVER;
 #if USE_CHEATS
@@ -11051,56 +11164,92 @@ static NO_INLINE bool idleSkip(void)
 	if (!idleLoops || (start >> 24) == 0 || idlePause-- > 0)
 		return false;
 
+	/* Since the last time only the loop ran, and it is not done yet */
+	if (idleRunning && idleSameInputs())
+		return idleSkipRounds(end, idleLoop.ticks);
+	idleRunning = false;
+
 	/* It may get to such a loop before the next event, so look again in a while. But
 	 * a program that did not wait for some time mostly goes on like that: look less
-	 * often then. Finding that a loop changes its registers takes longer. */
+	 * often then. (There are two events in a line, so this is not always the same
+	 * one.) Finding that a loop changes its registers takes longer. */
 	idlePause = 0;
 	if (++idleMisses > 16)
-		idlePause = 7;
+		idlePause = 6;
 	else
 		idleNext = cpuTotalTicks + 256;
-	if (!idleCandidate(start))
+
+	if (idleLoop.start && idleLoop.arm == armState &&
+			start - idleLoop.first <= idleLoop.last - idleLoop.first)
+	{
+		if (idleSameInputs())
+		{
+			/* Get to where the round started */
+			const int loads = idleLoop.loads;
+
+			for (steps = 0; bus.armNextPC != idleLoop.start; steps++)
+			{
+				if (steps == IDLE_MAX_STEPS)
+					return false;
+				idleLoop.loads = IDLE_MAX_LOADS;
+				result = idleStep(end);
+				idleLoop.loads = loads;
+				if (result == IDLE_STEP_NO)
+					return false;
+				if (result == IDLE_STEP_EVENT)
+				{
+					idlePause = 0;
+					return true;
+				}
+			}
+			idleSave(&states[0]);
+			if (memcmp(&states[0], &idleLoop.state, sizeof(states[0])) == 0)
+				return idleSkipRounds(end, idleLoop.ticks);
+			start = idleLoop.start;
+		}
+	}
+	else if (!idleCandidate(start))
 		return false;
 	if (idleMisses > 16)
-		idlePause = 15;
+		idlePause = 14;
+	idleLoop.start = 0;
 
 	/* What the last event changed can take a few rounds to get to all registers. */
-	idleSave(&before);
-	for (round = (idleMisses > 16) ? 2 : 0; round < 3; round++)
+	round = (idleMisses > 16) ? 1 : 0;
+	idleSave(&states[round & 1]);
+	for (; round < 3; round++)
 	{
 		ticks = cpuTotalTicks;
 		steps = 0;
+		idleLoop.loads = 0;
 		do
 		{
-			uint32_t address;
-			const int kind = idleInstruction(cpuPrefetch0, bus.armNextPC, &address);
-
-			if (kind == IDLE_NO || (kind == IDLE_LOAD && !idleAddress(address)) ||
-					steps++ == IDLE_MAX_STEPS)
+			if (steps++ == IDLE_MAX_STEPS)
 				return false;
-			cpuNextEvent = 0;             /* Only one instruction */
-			if (armState)
-				armExecute();
-			else
-				thumbExecute();
-			cpuNextEvent = end;
-			if (cpuTotalTicks >= end)
+			result = idleStep(end);
+			if (result == IDLE_STEP_NO)
+				return false;
+			if (result == IDLE_STEP_EVENT)
 			{
 				idlePause = 0;
 				return true;
 			}
 		} while (bus.armNextPC != start);
 
-		idleSave(&after);
-		if (memcmp(&before, &after, sizeof(before)) == 0)
+		idleSave(&states[(round + 1) & 1]);
+		if (memcmp(&states[0], &states[1], sizeof(states[0])) == 0)
 		{
 			ticks = cpuTotalTicks - ticks;
-			cpuTotalTicks += (end - 1 - cpuTotalTicks) / ticks * ticks;
-			idlePause = idleMisses = 0;
-			idleNext = IDLE_NEVER;
-			return false;
+			if (idleLoop.loads <= IDLE_MAX_LOADS)
+			{
+				memcpy(idleLoop.code, idleCode(), idleCodeSize());
+				idleLoop.start = start;
+				idleLoop.state = states[0];
+				idleLoop.ticks = ticks;
+				idleLoop.waitcnt = READ16LE(ioMem + 0x204);
+			}
+			return idleSkipRounds(end, ticks);
 		}
-		before = after;
 	}
 	return false;
 }
