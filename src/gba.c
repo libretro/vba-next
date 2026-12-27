@@ -3242,6 +3242,23 @@ static int armUnknownInsn(uint32_t opcode)
 
 /* ALU ops (except multiply) ////////////////////////////////////////////// */
 
+/* Goes on from the PC that an instruction wrote, and returns its time. */
+static NO_INLINE int aluBranch(void)
+{
+    if (armState) {
+        bus.reg[15].I &= 0xFFFFFFFC;
+        bus.armNextPC = bus.reg[15].I;
+        bus.reg[15].I += 4;
+        ARM_PREFETCH;
+    } else {
+        bus.reg[15].I &= 0xFFFFFFFE;
+        bus.armNextPC = bus.reg[15].I;
+        bus.reg[15].I += 2;
+        THUMB_PREFETCH;
+    }
+    return CLOCKTICKS_UPDATE_TYPE32P;
+}
+
 /* ALU_INIT: init code (ALU_INIT_C or ALU_INIT_NC) */
 /* GETVALUE: load value and shift/rotate (VALUE_XXX) */
 /* OP: ALU operation (OP_XXX) */
@@ -3251,24 +3268,13 @@ static int armUnknownInsn(uint32_t opcode)
 
 #define ALU_INSN(ALU_INIT, GETVALUE, OP, MODECHANGE, ISREGSHIFT) \
     ALU_INIT GETVALUE OP;                                        \
-    if ((opcode & 0x0000F000) != 0x0000F000) {                   \
+    if (dest != 15) {                                            \
         /* Otherwise it is only the fetch: the loop does it */   \
         if (ISREGSHIFT)                                          \
             clockTicks = CLOCKTICKS_UPDATE_TYPE32 + ISREGSHIFT;  \
     } else {                                                     \
         MODECHANGE;                                              \
-        if (armState) {                                          \
-            bus.reg[15].I &= 0xFFFFFFFC;                         \
-            bus.armNextPC = bus.reg[15].I;                       \
-            bus.reg[15].I += 4;                                  \
-            ARM_PREFETCH;                                        \
-        } else {                                                 \
-            bus.reg[15].I &= 0xFFFFFFFE;                         \
-            bus.armNextPC = bus.reg[15].I;                       \
-            bus.reg[15].I += 2;                                  \
-            THUMB_PREFETCH;                                      \
-        }                                                        \
-        clockTicks = CLOCKTICKS_UPDATE_TYPE32P + ISREGSHIFT;     \
+        clockTicks = aluBranch() + ISREGSHIFT;                   \
     }
 
 #define MODECHANGE_NO  /*nothing*/
