@@ -93,7 +93,7 @@ typedef struct
 	int codeTicks;             /* The time to fetch one more instruction from it */
 	int codeTicksN;            /* The wait states if that is not sequential */
 	int codeTicksJump;         /* The time of a jump to it */
-	uint32_t codePrefetch;     /* Whether the prefetch buffer works there */
+	const uint16_t (*dataTicks)[256]; /* The time of data accesses from it */
 	uint32_t codeKey;          /* Which region and state these are for, or 0 */
 	uint32_t prefetch0;        /* The next instructions */
 	uint32_t codeMask;

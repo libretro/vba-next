@@ -644,6 +644,7 @@ static int check_threads(void)
    map[6].mask = 0x1FFFF;
    map[7].address = oam;
    map[7].mask = 0x3FF;
+   setDataTicks();
    memset(workRAM, 0, 0x400);
    g_threaded_renderer_enabled = 1;
    ThreadedRendererStart();

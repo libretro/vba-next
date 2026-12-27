@@ -402,8 +402,15 @@ static void hardware_reset(void)
 #define CODE_TIMING(wait, wait_seq) \
     bus.codeTicks = wait_seq[bus.codeRegion] + 1;\
     bus.codeTicksN = wait[bus.codeRegion];\
-    bus.codeTicksJump = 2 * wait_seq[bus.codeRegion] + wait[bus.codeRegion] + 3;\
-    bus.codePrefetch = bus.codeRegion - 8 <= 5 && bus.busPrefetchEnable;
+    bus.codeTicksJump = 2 * wait_seq[bus.codeRegion] + wait[bus.codeRegion] + 3;
+
+/* The time of a load from plain memory, when the prefetch buffer is empty before:
+ * by the state (ARM or Thumb), the region of the program, the size (32 bits or not)
+ * and the first byte of the address. The upper byte is what is in the buffer after
+ * that, or has NOT_PLAIN: for VRAM and the I/O registers, and what has no time here.
+ * A store takes one cycle less. */
+#define NOT_PLAIN 0x8000
+static uint16_t dataTicks[2][16][2][256];
 
 #define CODE_FLUSH(state, wait, wait_seq) \
     const uint32_t code_region = bus.armNextPC >> 24;\
@@ -412,6 +419,7 @@ static void hardware_reset(void)
       bus.codeKey = code_region | (state);\
       bus.codeRegion = code_region & 15;\
       CODE_TIMING(wait, wait_seq)\
+      bus.dataTicks = (const uint16_t (*)[256])dataTicks[(state) >> 9][bus.codeRegion];\
       bus.codeMemory = map[code_region].address;\
       bus.codeMask = map[code_region].mask;\
     }
@@ -3708,7 +3716,6 @@ static INLINE int _ctz_u32_fallback(uint32_t x)
  * are done here, and the others by the slow ones. */
 #define PLAIN_READS    0x1FAC   /* RAM, palette, OAM and ROM but the end */
 #define PLAIN_WRITES   0x00AC   /* RAM, palette and OAM */
-#define PLAIN_RAM      0x000C
 #define IS_PLAIN(region, regions) ((region) < 16 && (((regions) >> (region)) & 1))
 
 #define LOAD_32  0
@@ -3720,13 +3727,9 @@ static INLINE int _ctz_u32_fallback(uint32_t x)
 /* The time to access data in plain memory, and to fetch the next instruction.
  * The prefetch buffer gets instructions while the ROM is not used for data, if
  * it was empty. */
-static FORCE_INLINE int plainTicks(uint32_t region, int wait, uint8_t bit32)
+static NO_INLINE int plainTicks(uint32_t region, int wait, uint8_t bit32)
 {
 	const uint32_t code = bus.codeRegion;
-
-	/* Nearly always the buffer is empty, and stays that */
-	if ((bus.busPrefetchCount | bus.codePrefetch) == 0)
-		return wait + bus.codeTicksN;
 
 	if (CODE_IN_ROM(code) && region < 8)
 	{
@@ -3736,6 +3739,52 @@ static FORCE_INLINE int plainTicks(uint32_t region, int wait, uint8_t bit32)
 	}
 	bus.busPrefetchCount = 0;
 	return wait + (bit32 ? memoryWait32[code] : memoryWait[code]);
+}
+
+/* Has to be called when the wait states changed */
+static void setDataTicks(void)
+{
+	const uint32_t code = bus.codeRegion;
+	int thumb, word, region;
+
+	for (thumb = 0; thumb < 2; thumb++)
+	{
+		for (bus.codeRegion = 0; bus.codeRegion < 16; bus.codeRegion++)
+		{
+			for (word = 0; word < 2; word++)
+			{
+				uint16_t *ticks = dataTicks[thumb][bus.codeRegion][word];
+				memset(ticks, 0xFF, sizeof(dataTicks[0][0][0]));
+				for (region = 0; region < 16; region++)
+				{
+					if (!(((PLAIN_READS | 0x50) >> region) & 1))
+						continue;
+					bus.busPrefetchCount = 0;
+					ticks[region] = 3 + plainTicks(region,
+						word ? memoryWait32[region] : memoryWait[region],
+						thumb ? BITS_16 : BITS_32);
+					ticks[region] |= bus.busPrefetchCount << 8;
+					if (!((PLAIN_READS >> region) & 1))
+						ticks[region] |= NOT_PLAIN;
+				}
+			}
+		}
+	}
+	bus.codeRegion = code;
+	bus.busPrefetchCount = 0;
+	bus.dataTicks = (const uint16_t (*)[256])dataTicks[!armState][code];
+}
+
+/* The time of a load from any of the regions that have it in the table */
+static FORCE_INLINE int loadTicks(uint32_t region, bool word, uint8_t bit32)
+{
+	const uint32_t ticks = bus.dataTicks[word][region];
+
+	if (bus.busPrefetchCount)
+		return 3 + plainTicks(region,
+			word ? memoryWait32[region] : memoryWait[region], bit32);
+	bus.busPrefetchCount = (ticks >> 8) & 0x7F;
+	return ticks & 0xFF;
 }
 
 static uint32_t loadSlow(uint32_t address, int kind)
@@ -3781,10 +3830,10 @@ static int vramLoad(uint32_t address, uint32_t *dest, int kind, int bit32)
 	if (kind == LOAD_32)
 	{
 		*dest = READ32LE((const uint32_t *)data);
-		return 3 + plainTicks(6, memoryWait32[6], bit32);
+		return loadTicks(6, true, bit32);
 	}
 	*dest = READ16LE((const uint16_t *)data);
-	return 3 + plainTicks(6, memoryWait[6], bit32);
+	return loadTicks(6, false, bit32);
 }
 
 /* Programs wait for registers like VCOUNT and KEYINPUT. Timers are left out, as
@@ -3797,7 +3846,7 @@ static int ioLoad16(uint32_t address, uint32_t *dest, int bit32)
 		!ioReadable[offset])
 		return memoryLoadSlow(address, dest, LOAD_U16, bit32);
 	*dest = READ16LE((const uint16_t *)&ioMem[offset]);
-	return 3 + plainTicks(4, memoryWait[4], bit32);
+	return loadTicks(4, false, bit32);
 }
 
 static FORCE_INLINE int memoryLoad(uint32_t address, uint32_t *dest,
@@ -3806,10 +3855,11 @@ static FORCE_INLINE int memoryLoad(uint32_t address, uint32_t *dest,
 	const uint32_t region = address >> 24;
 	const uint32_t align = (kind == LOAD_32) ? 3 :
 		(kind == LOAD_U16 || kind == LOAD_S16) ? 1 : 0;
+	const uint32_t ticks = bus.dataTicks[kind == LOAD_32][region];
 	const uint8_t *data;
 
 	/* The clock of cartridges is read as halfwords in ROM */
-	if (!IS_PLAIN(region, PLAIN_READS) || (address & align) ||
+	if ((ticks & NOT_PLAIN) || (address & align) ||
 		(align == 1 && address - 0x080000C4 <= 4))
 	{
 		if (kind == LOAD_U16 && region == 4)
@@ -3838,8 +3888,7 @@ static FORCE_INLINE int memoryLoad(uint32_t address, uint32_t *dest,
 			*dest = (uint32_t)(int8_t)*data;
 			break;
 	}
-	return 3 + plainTicks(region,
-		kind == LOAD_32 ? memoryWait32[region] : memoryWait[region], bit32);
+	return loadTicks(region, kind == LOAD_32, bit32);
 }
 
 static int memoryStoreSlow(uint32_t address, uint32_t value, int size, int bit32)
@@ -3874,10 +3923,10 @@ static int videoStore(uint32_t address, uint32_t value, int size, int bit32)
 	if (size == 32)
 	{
 		WRITE32LE((uint32_t *)data, value);
-		return 2 + plainTicks(region, memoryWait32[region], bit32);
+		return loadTicks(region, true, bit32) - 1;
 	}
 	WRITE16LE((uint16_t *)data, value);
-	return 2 + plainTicks(region, memoryWait[region], bit32);
+	return loadTicks(region, false, bit32) - 1;
 }
 
 static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
@@ -3886,7 +3935,7 @@ static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 	const uint32_t region = address >> 24;
 	uint8_t *data;
 
-	if (!IS_PLAIN(region, PLAIN_RAM))
+	if ((region & ~1U) != 2)        /* RAM */
 	{
 		if (size != 8 && region - 5 <= 2)
 			return videoStore(address, value, size, bit32);
@@ -3900,8 +3949,7 @@ static FORCE_INLINE int memoryStore(uint32_t address, uint32_t value,
 		WRITE16LE((uint16_t *)data, value);
 	else
 		*data = value;
-	return 2 + plainTicks(region,
-		size == 32 ? memoryWait32[region] : memoryWait[region], bit32);
+	return loadTicks(region, size == 32, bit32) - 1;
 }
 
 #define MEMORY_LOAD(name, kind) \
@@ -5091,7 +5139,9 @@ static FORCE_INLINE void armLoop(const int cheats)
 				case 0x0D: /* LE */
 					if (!Z_FLAG && N_FLAG == V_FLAG) goto skipped;
 					break;
-				default:   /* never */
+				case 0x0E:
+					break;
+				case 0x0F: /* never */
 					goto skipped;
 			}
 		}
@@ -10357,7 +10407,7 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 				bus.busPrefetchEnable = false;
 
 			bus.busPrefetch = false;
-			bus.busPrefetchCount = 0;
+			setDataTicks();
 
 			if (armState)
 			{
@@ -10504,6 +10554,7 @@ void CPUReset (void)
 	int i;
 
 	idleReset();
+	setDataTicks();
 	if(gbaSaveType == 0)
 	{
 		if(eepromInUse)

@@ -286,6 +286,68 @@ static void test_waiting(void)
    result("loops with a count, a timer or a store are not", ok);
 }
 
+/* The table with the time of accesses to plain memory has to give the same as the
+ * functions for any address, also for what is in the prefetch buffer then. */
+static bool same_access_ticks(uint32_t code, bool arm, uint32_t address,
+   uint32_t prefetched, int kind)
+{
+   static int (*const load[2][3])(uint32_t, uint32_t *) = {
+      { thumbLoad32, thumbLoadU16, thumbLoadU8 },
+      { armLoad32, armLoadU16, armLoadU8 } };
+   static int (*const store[2][3])(uint32_t, uint32_t) = {
+      { thumbStore32, thumbStore16, thumbStore8 },
+      { armStore32, armStore16, armStore8 } };
+   static const int size[3] = { 32, 16, 8 };
+   const int bit32 = arm ? BITS_32 : BITS_16;
+   uint32_t value[2], buffer[2];
+   int ticks[2];
+
+   start(code, arm);
+   bus.busPrefetchCount = prefetched;
+   ticks[0] = load[arm][kind](address, &value[0]);
+   buffer[0] = bus.busPrefetchCount;
+   bus.busPrefetchCount = prefetched;
+   ticks[1] = memoryLoadSlow(address, &value[1], kind, bit32);
+   buffer[1] = bus.busPrefetchCount;
+   if (ticks[0] != ticks[1] || value[0] != value[1] || buffer[0] != buffer[1])
+      return false;
+   if ((address >> 24) >= 8 || (address >> 24) == 4)
+      return true;
+
+   bus.busPrefetchCount = prefetched;
+   ticks[0] = store[arm][kind](address, 0x1234);
+   buffer[0] = bus.busPrefetchCount;
+   bus.busPrefetchCount = prefetched;
+   ticks[1] = memoryStoreSlow(address, 0x1234, size[kind], bit32);
+   buffer[1] = bus.busPrefetchCount;
+   return ticks[0] == ticks[1] && buffer[0] == buffer[1];
+}
+
+static void test_access_ticks(void)
+{
+   static const uint32_t code[] = { 0x02000100, CODE, 0x08000200, 0x0A000200, 0x0C000200 };
+   static const uint32_t address[] = { 0x02000800, 0x03000800, 0x04000004, 0x05000100,
+      0x06000800, 0x07000100, 0x08001000, 0x09001000, 0x0A001000, 0x0C001000 };
+   static const uint32_t prefetched[] = { 0, 1, 3, 7, 0x1F, 0xFF, 0x100, 0x1FF };
+   int waitcnt, c, a, p, kind, arm;
+   int bad = 0;
+
+   for (waitcnt = 0; waitcnt < 0x8000; waitcnt += 0x25C)
+   {
+      CPUWriteHalfWord(0x04000204, waitcnt);
+      for (c = 0; c < 5; c++)
+         for (arm = 0; arm < 2; arm++)
+            for (a = 0; a < 10; a++)
+               for (p = 0; p < 8; p++)
+                  for (kind = 0; kind < 3; kind++)
+                     bad += !same_access_ticks(code[c], arm != 0, address[a],
+                           prefetched[p], kind);
+   }
+   CPUWriteHalfWord(0x04000204, 0);
+   bus.busPrefetchCount = 0;
+   result("time of memory accesses", bad == 0);
+}
+
 int main(void)
 {
    /* ldr r1,[pc,#12] / bx r1 / nop / nop / nop / address */
@@ -403,6 +465,7 @@ int main(void)
    result("unaligned load from SP", bus.reg[0].I == 0x11443322);
 
    test_waiting();
+   test_access_ticks();
 
    CPUCleanUp();
    if (failed)
