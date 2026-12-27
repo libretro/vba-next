@@ -6487,6 +6487,9 @@ typedef struct
 	uint32_t blend_b;
 	uint32_t fade_a;         /* Both for gfxFade */
 	uint32_t fade_b;
+	/* For MIX_FRONT: 4 bits for each pixel, that are set if it is painted. There
+	 * are 8 pixels in each one, and one more at both sides of the line. */
+	uint32_t covered[32];
 } mix_line;
 
 /* What is painted: the line of the picture, the pixels on top, these with the
@@ -6497,6 +6500,8 @@ typedef struct
 #define MIX_BELOW 2
 #define MIX_BLEND 3
 #define MIX_FADE  4
+/* The line of the picture from front to back: only pixels that are not covered */
+#define MIX_FRONT 5
 
 /* The pixels from some place in the line */
 typedef struct
@@ -6551,6 +6556,17 @@ static FORCE_INLINE void mixPixel(const int kind, const int windows,
 	row->top[x] = color | bits;
 }
 
+/* Paints a pixel if it is not covered, for MIX_FRONT. */
+static FORCE_INLINE void frontPixel(mix_line *mix, uint32_t x, uint32_t color)
+{
+	uint32_t *covered = &mix->covered[(x + 8) >> 3];
+	const uint32_t pixel = 0xFU << ((x & 7) * 4);
+	if(*covered & pixel)
+		return;
+	*covered |= pixel;
+	mix->line[x] = (uint16_t)color;
+}
+
 /* The place of a line in the map of a text background */
 typedef struct
 {
@@ -6568,6 +6584,18 @@ static FORCE_INLINE uint32_t textTile(const text_pos *pos, uint32_t column)
 	return READ16LE(entry);
 }
 
+/* Goes through the tiles of a line. entry is where the one of column is. */
+#define TEXT_ENTRY(pos, column) \
+	(&(pos).map[((column) & 31) + (((column) & 32) << 5)])
+#define TEXT_NEXT(pos, column, entry) \
+	if(++(column) & 31) \
+		(entry)++; \
+	else \
+	{ \
+		(column) &= (pos).columns; \
+		(entry) = TEXT_ENTRY(pos, column); \
+	}
+
 /* Pixels of a whole row are written out one by one: not all compilers unroll
  * the loop that it would be. */
 #define TEXT_PIXEL4(n, shift) \
@@ -6580,17 +6608,22 @@ static FORCE_INLINE uint32_t textTile(const text_pos *pos, uint32_t column)
 			palette[(pixels >> (shift)) & 0xFF], bits, bit)
 
 static FORCE_INLINE void drawTextLine(const int kind, const int windows,
-	const int bpp8, mix_line *mix, const text_pos *pos, int x,
+	const int bpp8, mix_line *mix, const text_pos *at, int x,
 	const uint16_t *palette, uint32_t bits, uint32_t bit)
 {
+	/* This is a copy, for the compiler to know that painting does not change it */
+	const text_pos pos = *at;
 	const mix_row line = mixRow(mix, 0);
-	uint32_t column = pos->column;
+	uint32_t column = pos.column;
+	const uint16_t *entry = TEXT_ENTRY(pos, column);
 
-	for(; x < 240; x += 8, column = (column + 1) & pos->columns)
+	for(; x < 240; x += 8)
 	{
-		const uint32_t tile = textTile(pos, column);
-		const uint32_t tile_row = (tile & 0x800) ? 7 - pos->row : pos->row;
+		const uint32_t tile = READ16LE(entry);
+		const uint32_t tile_row = (tile & 0x800) ? 7 - pos.row : pos.row;
 		uint32_t start = 0, end = 8, i, part;
+
+		TEXT_NEXT(pos, column, entry);
 
 		if(x < 0)
 			start = 0 - x;
@@ -6599,11 +6632,11 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 
 		if(bpp8)
 		{
-			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 64 + tile_row * 8];
+			const uint8_t *data = &pos.tiles[(tile & 0x3FF) * 64 + tile_row * 8];
 			for(part = 0; part < 8; part += 4)
 			{
 				uint32_t pixels = READ32LE(&data[(tile & 0x400) ? 4 - part : part]);
-				if(!pixels || (tile & 0x3FF) >= pos->end)
+				if(!pixels || (tile & 0x3FF) >= pos.end)
 					continue;
 				if(start == 0 && end == 8)
 				{
@@ -6632,10 +6665,10 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 		}
 		else
 		{
-			const uint8_t *data = &pos->tiles[(tile & 0x3FF) * 32 + tile_row * 4];
+			const uint8_t *data = &pos.tiles[(tile & 0x3FF) * 32 + tile_row * 4];
 			const uint16_t *colors = &palette[(tile >> 12) * 16];
 			uint32_t pixels = READ32LE(data);
-			if(!pixels || (tile & 0x3FF) >= pos->end)
+			if(!pixels || (tile & 0x3FF) >= pos.end)
 				continue;
 			if(start == 0 && end == 8)
 			{
@@ -6698,11 +6731,128 @@ static FORCE_INLINE void drawTextMosaic(const int kind, const int windows,
 				color += (tile >> 12) * 16;
 		}
 
-		if(color)
+		if(color && kind == MIX_FRONT)
+			for(; x < end; x++)
+				frontPixel(mix, x, palette[color]);
+		else if(color)
 			for(; x < end; x++)
 				mixPixel(kind, windows, &line, x, palette[color], bits, bit);
 		x = end;
 	}
+}
+
+/* From front to back. This looks at 8 pixels at once: most of them are covered in
+ * lines with some backgrounds, or are not and have no transparent pixels. */
+#define FRONT_PIXEL4(n) \
+	if((pixels >> ((n) * 4)) & 0xF) \
+		line[n] = colors[(pixels >> ((n) * 4)) & 0xF]
+#define FRONT_PIXEL8(n) \
+	if(seen & (0xFU << ((n) * 4))) \
+		line[n] = palette[data[(n) ^ flip]]
+
+static FORCE_INLINE void drawTextFront(const int bpp8, const int last, mix_line *mix,
+	const text_pos *at, int x, const uint16_t *palette)
+{
+	const text_pos pos = *at;
+	const uint32_t shift = ((x + 8) & 7) * 4;
+	uint32_t *covered = &mix->covered[(x + 8) >> 3];
+	uint32_t column = pos.column;
+	const uint16_t *entry = TEXT_ENTRY(pos, column);
+
+	for(; x < 240; x += 8, covered++)
+	{
+		const uint32_t tile = READ16LE(entry);
+		const uint32_t tile_row = (tile & 0x800) ? 7 - pos.row : pos.row;
+		uint16_t *line = mix->line + x;
+		uint32_t above, seen;
+
+		TEXT_NEXT(pos, column, entry);
+		if((tile & 0x3FF) >= pos.end)
+			continue;
+
+		if(bpp8)
+		{
+			const uint8_t *data = &pos.tiles[(tile & 0x3FF) * 64 + tile_row * 8];
+			const uint32_t flip = (tile & 0x400) ? 7 : 0;
+			uint32_t i;
+			above = (covered[0] >> shift) | ((covered[1] << 1) << (31 - shift));
+			if(above == 0xFFFFFFFF)
+				continue;
+			for(i = 0, seen = 0; i < 8; i++)
+				if(data[i ^ flip])
+					seen |= 0xFU << (i * 4);
+			if(!last)
+			{
+				covered[0] |= seen << shift;
+				covered[1] |= (seen >> 1) >> (31 - shift);
+			}
+			seen &= ~above;
+			FRONT_PIXEL8(0); FRONT_PIXEL8(1); FRONT_PIXEL8(2); FRONT_PIXEL8(3);
+			FRONT_PIXEL8(4); FRONT_PIXEL8(5); FRONT_PIXEL8(6); FRONT_PIXEL8(7);
+		}
+		else
+		{
+			const uint8_t *data = &pos.tiles[(tile & 0x3FF) * 32 + tile_row * 4];
+			const uint16_t *colors = &palette[(tile >> 12) * 16];
+			uint32_t pixels = READ32LE(data);
+			if(!pixels)
+				continue;
+			above = (covered[0] >> shift) | ((covered[1] << 1) << (31 - shift));
+			if(above == 0xFFFFFFFF)
+				continue;
+			if(tile & 0x400)
+			{
+				pixels = ((pixels >> 4) & 0x0F0F0F0F) | ((pixels & 0x0F0F0F0F) << 4);
+				pixels = ((pixels >> 8) & 0x00FF00FF) | ((pixels & 0x00FF00FF) << 8);
+				pixels = (pixels >> 16) | (pixels << 16);
+			}
+			seen = pixels | (pixels >> 1);
+			seen = ((seen | (seen >> 2)) & 0x11111111) * 15;
+			if(!last)
+			{
+				covered[0] |= seen << shift;
+				covered[1] |= (seen >> 1) >> (31 - shift);
+			}
+			if((seen & ~above) == 0xFFFFFFFF)
+			{
+				line[0] = colors[pixels & 0xF];
+				line[1] = colors[(pixels >> 4) & 0xF];
+				line[2] = colors[(pixels >> 8) & 0xF];
+				line[3] = colors[(pixels >> 12) & 0xF];
+				line[4] = colors[(pixels >> 16) & 0xF];
+				line[5] = colors[(pixels >> 20) & 0xF];
+				line[6] = colors[(pixels >> 24) & 0xF];
+				line[7] = colors[pixels >> 28];
+				continue;
+			}
+			pixels &= ~above;
+			/* Often only one side of it is seen */
+			if(pixels & 0xFFFF)
+			{
+				FRONT_PIXEL4(0); FRONT_PIXEL4(1); FRONT_PIXEL4(2); FRONT_PIXEL4(3);
+			}
+			if(pixels >> 16)
+			{
+				FRONT_PIXEL4(4); FRONT_PIXEL4(5); FRONT_PIXEL4(6); FRONT_PIXEL4(7);
+			}
+		}
+	}
+}
+
+/* bits is set for the last one, which covers nothing that matters */
+static void drawText50(mix_line *mix, const text_pos *pos, uint32_t xofs,
+	uint32_t mosaicX, bool bpp8, const uint16_t *palette, uint32_t bits,
+	uint32_t bit)
+{
+	if(mosaicX > 1)
+		drawTextMosaic(MIX_FRONT, 0, mix, pos, xofs, mosaicX, bpp8, palette, bits,
+			bit);
+	else if(bpp8)
+		drawTextFront(1, 0, mix, pos, 0 - (int)xofs, palette);
+	else if(bits)
+		drawTextFront(0, 1, mix, pos, 0 - (int)xofs, palette);
+	else
+		drawTextFront(0, 0, mix, pos, 0 - (int)xofs, palette);
 }
 
 #define DRAW_TEXT(kind, windows) \
@@ -6736,12 +6886,13 @@ typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
 	uint32_t bits, uint32_t bit);
 
-static const draw_text_t drawText[5][2] = {
+static const draw_text_t drawText[6][2] = {
 	{ drawText00, drawText01 },
 	{ drawText10, drawText11 },
 	{ drawText20, drawText21 },
 	{ drawText30, drawText31 },
-	{ drawText40, drawText41 }
+	{ drawText40, drawText41 },
+	{ drawText50, NULL }
 };
 
 static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
@@ -8393,6 +8544,11 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 			const uint32_t pixel = obj->pixels[x];
 			if((pixel >> 25) != priority)
 				continue;
+			if(kind == MIX_FRONT)
+			{
+				frontPixel(mix, x, pixel & 0xFFFF);
+				continue;
+			}
 			/* Those that are semi-transparent blend whatever windows say */
 			if(kind != MIX_BLEND)
 				mixPixel(kind, windows, &line, x, pixel & 0xFFFF, bits |
@@ -8522,6 +8678,38 @@ static bool canBlendEarly(uint32_t blending, uint32_t below, uint32_t layers,
 	return true;
 }
 
+/* Paints a line without effects from front to back. With more than one background a
+ * part of them is covered, and this skips what is. It is only worth it for text
+ * backgrounds. */
+static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mix,
+	const obj_line *obj)
+{
+	uint32_t backdrop;
+	int priority, layer, x;
+	INIT_RENDERER_CONTEXT(renderer_idx);
+
+	backdrop = PAL_U16[0];
+	for(x = 0; x < 240; x++)
+		mix->line[x] = (uint16_t)backdrop;
+	memset(mix->covered, 0, sizeof(mix->covered));
+	mix->covered[0] = mix->covered[31] = 0xFFFFFFFF;
+
+	for(priority = 0; priority < 4; priority++)
+	{
+		if(obj->blocks[priority])
+			mixObjects(MIX_FRONT, 0, mix, obj, priority, 0, 0);
+		for(layer = Layer_BG0; layer <= Layer_BG3; layer++)
+		{
+			if(!(layers & (1 << layer)) ||
+				(RENDERER_IO_REGISTERS[REG_BG0CNT + layer] & 3) != (uint32_t)priority)
+				continue;
+			layers &= ~(1 << layer);
+			gfxDrawTextScreen(layer, renderer_idx, mix, MIX_FRONT, false,
+				!layers && !(obj->blocks[1] | obj->blocks[2] | obj->blocks[3]));
+		}
+	}
+}
+
 /*
 Draws a line of any mode. type is 0 without effects nor windows, 1 with effects
 and 2 with windows.
@@ -8631,6 +8819,11 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
 
 	mix.line = lineMix;
+	if(!affine && (layers & (layers - 1)) != 0 && !mixed && !fading && !windows)
+	{
+		paintFront(renderer_idx, layers, &mix, &obj);
+		goto painted;
+	}
 	backdrop = PAL_U16[0] | bits[5];
 	if(mixed)
 	{
@@ -8698,6 +8891,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		}
 	}
 
+painted:
 	if(mixed && !early)
 	{
 		if(effect >= SpecialEffect_Brightness_Increase)

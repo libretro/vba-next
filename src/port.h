@@ -129,4 +129,13 @@
  #define FORCE_INLINE
 #endif
 
+/* For what would take registers from its caller */
+#if defined(_MSC_VER)
+ #define NO_INLINE __declspec(noinline)
+#elif defined(__GNUC__)
+ #define NO_INLINE __attribute__((noinline))
+#else
+ #define NO_INLINE
+#endif
+
 #endif /* PORT_H */
