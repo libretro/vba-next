@@ -963,7 +963,7 @@ unreadable:
 				if (armState)
 					value = CPUReadMemoryQuick(bus.reg[15].I);
 				else
-					value = CPUReadHalfWordQuick(bus.reg[15].I) | CPUReadHalfWordQuick(bus.reg[15].I) << 16;
+					value = CPUReadHalfWordQuick(bus.reg[15].I) | ((uint32_t)CPUReadHalfWordQuick(bus.reg[15].I) << 16);
 			}
 	}
 
