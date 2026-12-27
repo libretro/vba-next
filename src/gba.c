@@ -388,8 +388,6 @@ static void hardware_reset(void)
 #endif
 
 #define RENDERER_R_BLDCNT_Color_Special_Effect ((RENDERER_BLDMOD >> 6) & 3)
-#define RENDERER_R_BLDCNT_IsTarget1(target) ((target) & (RENDERER_BLDMOD     ))
-#define RENDERER_R_BLDCNT_IsTarget2(target) ((target) & (RENDERER_BLDMOD >> 8))
 
 /*============================================================
 	GBA INLINE
@@ -441,17 +439,11 @@ static void hardware_reset(void)
 #define SPREAD_MASK 0x03E07C1F
 #define SPREAD_ONE  0x00200401
 
-static INLINE uint32_t gfxIncreaseBrightness(uint32_t color, uint32_t factor)
+/* Brings a color closer to white or black by brightness / 16 of the way: factor is
+ * the 16 - brightness of it that is left, and add is what comes with that. */
+static INLINE uint32_t gfxFade(uint32_t color, uint32_t factor, uint32_t add)
 {
-	color = SPREAD_COLOR(color & 0xFFFF);
-	color += (((SPREAD_MASK - color) * factor + SPREAD_ONE * 8) >> 4) & SPREAD_MASK;
-	return (color >> 16) | color;
-}
-
-static INLINE uint32_t gfxDecreaseBrightness(uint32_t color, uint32_t factor)
-{
-	color = SPREAD_COLOR(color & 0xFFFF);
-	color -= ((color * factor + SPREAD_ONE * 7) >> 4) & SPREAD_MASK;
+	color = ((SPREAD_COLOR(color & 0xFFFF) * factor + add) >> 4) & SPREAD_MASK;
 	return (color >> 16) | color;
 }
 
@@ -635,8 +627,6 @@ static uint16_t io_registers[0x200];
 #define SpecialEffect_Brightness_Decrease (3)
 
 /* Special effect targets. */
-#define R_BLDCNT_IsTarget1(target) ((target) & (BLDMOD     ))
-#define R_BLDCNT_IsTarget2(target) ((target) & (BLDMOD >> 8))
 
 
 
@@ -6495,14 +6485,18 @@ typedef struct
 	uint16_t *line;          /* The line of the picture */
 	uint32_t blend_a;        /* The factors of a 1st and a 2nd target, of 16 */
 	uint32_t blend_b;
+	uint32_t fade_a;         /* Both for gfxFade */
+	uint32_t fade_b;
 } mix_line;
 
 /* What is painted: the line of the picture, the pixels on top, these with the
- * ones below, or a blend with the pixels on top */
+ * ones below, a blend with the pixels on top, or the line of the picture with a
+ * change of brightness */
 #define MIX_LINE  0
 #define MIX_TOP   1
 #define MIX_BELOW 2
 #define MIX_BLEND 3
+#define MIX_FADE  4
 
 /* The pixels from some place in the line */
 typedef struct
@@ -6513,6 +6507,8 @@ typedef struct
 	const uint8_t *mask;
 	uint32_t blend_a;
 	uint32_t blend_b;
+	uint32_t fade_a;
+	uint32_t fade_b;
 } mix_row;
 
 static FORCE_INLINE mix_row mixRow(mix_line *mix, uint32_t x)
@@ -6524,6 +6520,8 @@ static FORCE_INLINE mix_row mixRow(mix_line *mix, uint32_t x)
 	row.mask = &mix->mask[x];
 	row.blend_a = mix->blend_a;
 	row.blend_b = mix->blend_b;
+	row.fade_a = mix->fade_a;
+	row.fade_b = mix->fade_b;
 	return row;
 }
 
@@ -6535,8 +6533,10 @@ static FORCE_INLINE void mixPixel(const int kind, const int windows,
 {
 	if(windows && !(row->mask[x] & bit))
 		return;
-	if(kind == MIX_LINE)
+	if(kind == MIX_LINE || kind == MIX_FADE)
 	{
+		if(kind == MIX_FADE && (!windows || (row->mask[x] & LayerMask_SFX)))
+			color = gfxFade(color, row->fade_a, row->fade_b);
 		row->line[x] = (uint16_t)color;
 		return;
 	}
@@ -6729,16 +6729,19 @@ DRAW_TEXT(2, 0)
 DRAW_TEXT(2, 1)
 DRAW_TEXT(3, 0)
 DRAW_TEXT(3, 1)
+DRAW_TEXT(4, 0)
+DRAW_TEXT(4, 1)
 
 typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
 	uint32_t bits, uint32_t bit);
 
-static const draw_text_t drawText[4][2] = {
+static const draw_text_t drawText[5][2] = {
 	{ drawText00, drawText01 },
 	{ drawText10, drawText11 },
 	{ drawText20, drawText21 },
-	{ drawText30, drawText31 }
+	{ drawText30, drawText31 },
+	{ drawText40, drawText41 }
 };
 
 static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
@@ -6990,6 +6993,8 @@ DRAW_AFFINE(0, 2, 0)
 DRAW_AFFINE(0, 2, 1)
 DRAW_AFFINE(0, 3, 0)
 DRAW_AFFINE(0, 3, 1)
+DRAW_AFFINE(0, 4, 0)
+DRAW_AFFINE(0, 4, 1)
 DRAW_AFFINE(1, 0, 0)
 DRAW_AFFINE(1, 0, 1)
 DRAW_AFFINE(1, 1, 0)
@@ -6998,6 +7003,8 @@ DRAW_AFFINE(1, 2, 0)
 DRAW_AFFINE(1, 2, 1)
 DRAW_AFFINE(1, 3, 0)
 DRAW_AFFINE(1, 3, 1)
+DRAW_AFFINE(1, 4, 0)
+DRAW_AFFINE(1, 4, 1)
 DRAW_AFFINE(2, 0, 0)
 DRAW_AFFINE(2, 0, 1)
 DRAW_AFFINE(2, 1, 0)
@@ -7006,17 +7013,22 @@ DRAW_AFFINE(2, 2, 0)
 DRAW_AFFINE(2, 2, 1)
 DRAW_AFFINE(2, 3, 0)
 DRAW_AFFINE(2, 3, 1)
+DRAW_AFFINE(2, 4, 0)
+DRAW_AFFINE(2, 4, 1)
 
 typedef void (*draw_affine_t)(mix_line *mix, const affine_pos *at,
 	uint32_t mosaicX, const uint16_t *palette, uint32_t bits, uint32_t bit);
 
-static const draw_affine_t drawAffine[3][4][2] = {
+static const draw_affine_t drawAffine[3][5][2] = {
 	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 },
-	  { drawAffine020, drawAffine021 }, { drawAffine030, drawAffine031 } },
+	  { drawAffine020, drawAffine021 }, { drawAffine030, drawAffine031 },
+	  { drawAffine040, drawAffine041 } },
 	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 },
-	  { drawAffine120, drawAffine121 }, { drawAffine130, drawAffine131 } },
+	  { drawAffine120, drawAffine121 }, { drawAffine130, drawAffine131 },
+	  { drawAffine140, drawAffine141 } },
 	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 },
-	  { drawAffine220, drawAffine221 }, { drawAffine230, drawAffine231 } }
+	  { drawAffine220, drawAffine221 }, { drawAffine230, drawAffine231 },
+	  { drawAffine240, drawAffine241 } }
 };
 
 /* A reference point register: 20.8 bits, signed */
@@ -8447,42 +8459,34 @@ static void gfxDrawWindows(int renderer_idx, const uint8_t *obj_window,
 	}
 }
 
-/* Applies the effects, where windows allow them. Semi-transparent objects blend
- * with a 2nd target below them always, and without it they are like the rest. They
- * are 1st targets, except if it is the brightness that changes. */
-static FORCE_INLINE void mixEffects(const int effect, const int windows,
-	mix_line *mix, uint32_t blend_a, uint32_t blend_b, uint32_t brightness)
+/* Applies the effects at the end, where windows allow them. Semi-transparent objects
+ * blend with a 2nd target below them always, and without it they are like the rest.
+ * They are 1st targets, except if it is the brightness that changes. */
+static FORCE_INLINE void mixEffects(const bool fade, const int windows,
+	mix_line *mix)
 {
 	uint32_t x;
 
 	for(x = 0; x < 240; x++)
 	{
 		const uint32_t color = mix->top[x];
-		bool enabled;
+		const uint32_t below = mix->below[x];
 
-		if(effect == SpecialEffect_None ||
-			(effect == SpecialEffect_Alpha_Blending && !windows))
+		if(!fade && !windows)
 		{
-			const uint32_t below = mix->below[x];
 			if(color & (below / (MIX_TARGET2 / MIX_TARGET1)) & MIX_TARGET1)
-				mix->top[x] = gfxAlphaBlend(color, below, blend_a, blend_b);
+				mix->top[x] = gfxAlphaBlend(color, below, mix->blend_a, mix->blend_b);
 			continue;
 		}
 
 		if(!(color & (MIX_TARGET1 | MIX_SEMI)))
 			continue;
-
-		enabled = (color & MIX_TARGET1) &&
-			(!windows || (mix->mask[x] & LayerMask_SFX));
-
-		if(((color & MIX_SEMI) ||
-			(effect == SpecialEffect_Alpha_Blending && enabled)) &&
-			(mix->below[x] & MIX_TARGET2))
-			mix->top[x] = gfxAlphaBlend(color, mix->below[x], blend_a, blend_b);
-		else if(effect == SpecialEffect_Brightness_Increase && enabled)
-			mix->top[x] = gfxIncreaseBrightness(color, brightness);
-		else if(effect == SpecialEffect_Brightness_Decrease && enabled)
-			mix->top[x] = gfxDecreaseBrightness(color, brightness);
+		if(((color & MIX_SEMI) || (!fade && (mix->mask[x] & LayerMask_SFX))) &&
+			(below & MIX_TARGET2))
+			mix->top[x] = gfxAlphaBlend(color, below, mix->blend_a, mix->blend_b);
+		else if(fade && (color & MIX_TARGET1) &&
+			(!windows || (mix->mask[x] & LayerMask_SFX)))
+			mix->top[x] = gfxFade(color, mix->fade_a, mix->fade_b);
 	}
 }
 
@@ -8541,13 +8545,12 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t targets = 0;
 	uint16_t *lineMix;
 	uint32_t brightness;
-	uint32_t blend_a, blend_b;
-	uint32_t visible;
-	uint32_t blending = 0;   /* The layers that blend, objects only where set */
-	bool early = false;
+	uint32_t blending = 0;   /* The layers that blend, or some of their pixels */
+	uint32_t fading = 0;     /* The layers that change their brightness */
+	bool early = false;      /* Whether they blend when they are painted */
 	bool semi;
-	bool mixed;
-	bool fade;
+	bool mixed = false;
+	bool fade = false;       /* Whether the brightness of all of it changes */
 	int priority, layer, x;
 	mix_line mix;
 	obj_line obj;
@@ -8572,31 +8575,55 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		effect = SpecialEffect_None;
 	gfxDrawSprites(renderer_idx, &obj);
 	semi = obj.semi;
-	visible = layers | (1 << 5);
-	if(obj.blocks[0] | obj.blocks[1] | obj.blocks[2] | obj.blocks[3])
-		visible |= LayerMask_OBJ;
-
-	/* There is no blending without a 2nd target, nor if the 1st one stays as it
-	 * is. (But semi-transparent objects do not change their brightness if they
-	 * blend, whatever it is with) */
-	blend_a = coeff[RENDERER_COLEV & 0x1F];
-	blend_b = coeff[(RENDERER_COLEV >> 8) & 0x1F];
-	if(!RENDERER_R_BLDCNT_IsTarget2(visible) || (blend_a == 16 && blend_b == 0 &&
-		effect < SpecialEffect_Brightness_Increase))
+	memset(bits, 0, sizeof(bits));
+	if(effect != SpecialEffect_None || semi)
 	{
-		semi = false;
-		if(effect == SpecialEffect_Alpha_Blending)
-			effect = SpecialEffect_None;
-	}
+		uint32_t below = RENDERER_BLDMOD >> 8;
+		uint32_t visible = layers | (1 << 5);
+		if(obj.blocks[0] | obj.blocks[1] | obj.blocks[2] | obj.blocks[3])
+			visible |= LayerMask_OBJ;
 
-	for(layer = 0; layer < 6; layer++)
-	{
-		bits[layer] = RENDERER_R_BLDCNT_IsTarget2(1 << layer) ? MIX_TARGET2 : 0;
-		if(effect != SpecialEffect_None &&
-			RENDERER_R_BLDCNT_IsTarget1(visible & (1 << layer)))
+		/* There is no blending without a 2nd target, nor if the 1st one stays as
+		 * it is. (But semi-transparent objects do not change their brightness if
+		 * they blend, whatever it is with) */
+		mix.blend_a = coeff[RENDERER_COLEV & 0x1F];
+		mix.blend_b = coeff[(RENDERER_COLEV >> 8) & 0x1F];
+		if(!(visible & below) || (mix.blend_a == 16 && mix.blend_b == 0 &&
+			effect < SpecialEffect_Brightness_Increase))
 		{
-			bits[layer] |= MIX_TARGET1;
-			targets |= 1 << layer;
+			semi = false;
+			if(effect == SpecialEffect_Alpha_Blending)
+				effect = SpecialEffect_None;
+		}
+		if(effect != SpecialEffect_None)
+			targets = visible & RENDERER_BLDMOD;
+
+		if(effect >= SpecialEffect_Brightness_Increase)
+		{
+			mix.fade_a = 16 - brightness;
+			mix.fade_b = SPREAD_ONE * 8 +
+				(effect == SpecialEffect_Brightness_Increase ?
+				SPREAD_MASK * brightness : 0);
+			/* If the brightness of all that is there changes, it does after
+			 * painting, and else for each layer that it changes for. Together
+			 * with objects that blend it does at the end. */
+			if(!semi && targets == visible)
+				fade = true;
+			else if(!semi)
+				fading = targets;
+		}
+		else if(semi || targets)
+		{
+			blending = (targets & ~(1 << 5)) | (semi ? LayerMask_OBJ : 0);
+			early = canBlendEarly(blending, below, layers,
+				&RENDERER_IO_REGISTERS[REG_BG0CNT], &obj);
+		}
+		mixed = semi || (targets && effect == SpecialEffect_Alpha_Blending);
+		if(mixed)
+		{
+			for(layer = 0; layer < 6; layer++)
+				bits[layer] = (((below >> layer) & 1) ? MIX_TARGET2 : 0) |
+					(((targets >> layer) & 1) ? MIX_TARGET1 : 0);
 		}
 	}
 
@@ -8604,24 +8631,18 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
 
 	mix.line = lineMix;
-	/* If the brightness of all that is there changes, it does after painting */
-	fade = effect >= SpecialEffect_Brightness_Increase && !windows && !semi &&
-		targets == visible;
-	mixed = semi || (targets && !fade);
-	/* With a change of brightness that has to be done at the end too */
-	if(mixed && effect < SpecialEffect_Brightness_Increase)
-	{
-		blending = (targets & ~(1 << 5)) | (semi ? LayerMask_OBJ : 0);
-		early = canBlendEarly(blending, RENDERER_BLDMOD >> 8, layers,
-			&RENDERER_IO_REGISTERS[REG_BG0CNT], &obj);
-	}
-	mix.blend_a = blend_a;
-	mix.blend_b = blend_b;
 	backdrop = PAL_U16[0] | bits[5];
 	if(mixed)
 	{
 		for(x = 0; x < 240; x++)
 			mix.top[x] = backdrop;
+	}
+	else if(fading & (1 << 5))
+	{
+		const uint32_t faded = gfxFade(backdrop, mix.fade_a, mix.fade_b);
+		for(x = 0; x < 240; x++)
+			lineMix[x] = (uint16_t)((!windows || (mix.mask[x] & LayerMask_SFX)) ?
+				faded : backdrop);
 	}
 	else
 	{
@@ -8642,8 +8663,12 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 				(RENDERER_IO_REGISTERS[REG_BG0CNT + layer] & 3) != priority)
 				continue;
 
-			kind = !mixed ? MIX_LINE : (effect == SpecialEffect_Alpha_Blending &&
-				(targets & (1 << layer))) ? (early ? MIX_BLEND : MIX_BELOW) : MIX_TOP;
+			if(!mixed)
+				kind = (fading & (1 << layer)) ? MIX_FADE : MIX_LINE;
+			else if(blending & (1 << layer))
+				kind = early ? MIX_BLEND : MIX_BELOW;
+			else
+				kind = MIX_TOP;
 			if(affine & (1 << layer))
 				gfxDrawAffineScreen(layer, renderer_idx, mode, &mix, kind, windows,
 					bits[layer]);
@@ -8654,7 +8679,9 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 
 		if(obj.blocks[priority])
 		{
-			if(!mixed && windows)
+			if(fading & LayerMask_OBJ)
+				mixObjects(MIX_FADE, windows, &mix, &obj, priority, 0, 0);
+			else if(!mixed && windows)
 				mixObjects(MIX_LINE, 1, &mix, &obj, priority, 0, 0);
 			else if(!mixed)
 				mixObjects(MIX_LINE, 0, &mix, &obj, priority, 0, 0);
@@ -8673,25 +8700,12 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 
 	if(mixed && !early)
 	{
-		switch(effect)
-		{
-			case SpecialEffect_None:
-				mixEffects(SpecialEffect_None, 0, &mix,
-					blend_a, blend_b, brightness);
-				break;
-			case SpecialEffect_Alpha_Blending:
-				mixEffects(SpecialEffect_Alpha_Blending, windows, &mix,
-					blend_a, blend_b, brightness);
-				break;
-			case SpecialEffect_Brightness_Increase:
-				mixEffects(SpecialEffect_Brightness_Increase, windows, &mix,
-					blend_a, blend_b, brightness);
-				break;
-			case SpecialEffect_Brightness_Decrease:
-				mixEffects(SpecialEffect_Brightness_Decrease, windows, &mix,
-					blend_a, blend_b, brightness);
-				break;
-		}
+		if(effect >= SpecialEffect_Brightness_Increase)
+			mixEffects(true, windows, &mix);
+		else if(effect == SpecialEffect_Alpha_Blending && windows)
+			mixEffects(false, 1, &mix);
+		else
+			mixEffects(false, 0, &mix);
 	}
 
 	if(mixed)
@@ -8701,15 +8715,17 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	}
 	else
 	{
-		if(fade && effect == SpecialEffect_Brightness_Increase)
+		if(fade && windows)
 		{
 			for(x = 0; x < 240; x++)
-				lineMix[x] = (uint16_t)gfxIncreaseBrightness(lineMix[x], brightness);
+				if(mix.mask[x] & LayerMask_SFX)
+					lineMix[x] = (uint16_t)gfxFade(lineMix[x], mix.fade_a, mix.fade_b);
 		}
 		else if(fade)
 		{
+			const uint32_t factor = mix.fade_a, add = mix.fade_b;
 			for(x = 0; x < 240; x++)
-				lineMix[x] = (uint16_t)gfxDecreaseBrightness(lineMix[x], brightness);
+				lineMix[x] = (uint16_t)gfxFade(lineMix[x], factor, add);
 		}
 		for(x = 0; x < 240; x++)
 			lineMix[x] = CONVERT_COLOR(lineMix[x]);
