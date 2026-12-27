@@ -485,6 +485,11 @@ static void random_scene(u32 mode, u32 objs, int effects, int windows)
       write_ioreg(IO_BLDCNT,   rnd(0x4000));
       write_ioreg(IO_BLDALPHA, rnd(0x2000) & 0x1F1F);
       write_ioreg(IO_BLDY,     rnd(32));
+      /* Without a 2nd target that is visible, or with nothing of its color */
+      if (!rnd(4))
+         write_ioreg(IO_BLDCNT, (read_ioreg(IO_BLDCNT) & 0xFF) | (0x100 << off));
+      if (!rnd(4))
+         write_ioreg(IO_BLDALPHA, 0x10 | rnd(16));
    }
 
    if (windows)
