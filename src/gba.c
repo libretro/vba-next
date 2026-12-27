@@ -526,11 +526,15 @@ static bool idleRunning;         /* Whether only the last loop ran since the las
  * some other way. */
 static uint32_t resultN = 0;     /* N is bit 31 */
 static uint32_t resultZ = 1;     /* Z is set if this is 0 */
+static uint32_t resultV = 0;     /* V is bit 31 */
 #define N_FLAG (resultN >> 31)
+#define V_FLAG (resultV >> 31)
 #define Z_FLAG (resultZ == 0)
 #define SET_NZ(result) (resultN = resultZ = (result))
+#define SET_V(on) (resultV = (on) ? 0x80000000 : 0)
+/* N is not V: the last comparison was signed and gave less */
+#define LESS_FLAG ((int32_t)(resultN ^ resultV) < 0)
 static bool C_FLAG = 0;
-static bool V_FLAG = 0;
 static bool armState = true;
 static bool armIrqEnable = true;
 static int armMode = 0x1f;
@@ -2421,7 +2425,8 @@ static void BIOS_SoftReset (void)
 	CPU_SWITCH_LOOP();
 	armMode = 0x1F;
 	armIrqEnable = false;
-	C_FLAG = V_FLAG = false;
+	C_FLAG = false;
+	SET_V(false);
 	SET_NZ(1);
 	bus.reg[13].I = 0x03007F00;
 	bus.reg[14].I = 0x00000000;
@@ -2672,7 +2677,7 @@ static void CPUUpdateFlags(bool breakLoop)
 	resultN = CPSR;
 	resultZ = ~CPSR & 0x40000000;
 	C_FLAG = (CPSR & 0x20000000) ? true: false;
-	V_FLAG = (CPSR & 0x10000000) ? true: false;
+	resultV = CPSR << 3;
 	armState = (CPSR & 0x20) ? false : true;
 	if (armState != wasArm)
 		CPU_SWITCH_LOOP();
@@ -2836,10 +2841,11 @@ static int armUnknownInsn(uint32_t opcode)
 #define IS_NEG(x) ((int32_t)(x) < 0)
 #define ADD_CARRY(a, b, res)    ((res) < (a))
 #define ADC_CARRY(a, b, res)    IS_NEG(((a) & (b)) | (((a) | (b)) & ~(res)))
-#define ADD_OVERFLOW(a, b, res) IS_NEG(((a) ^ (res)) & ((b) ^ (res)))
+/* In bit 31 */
+#define ADD_OVERFLOW(a, b, res) (((a) ^ (res)) & ((b) ^ (res)))
 #define SUB_CARRY(a, b, res)    ((a) >= (b))
 #define SBC_CARRY(a, b, res)    IS_NEG(((a) & ~(b)) | (((a) | ~(b)) & ~(res)))
-#define SUB_OVERFLOW(a, b, res) IS_NEG(((a) ^ (b)) & ((a) ^ (res)))
+#define SUB_OVERFLOW(a, b, res) (((a) ^ (b)) & ((a) ^ (res)))
 
 /* The following macros are used for optimization; any not defined for a */
 /* particular compiler/CPU combination default to the C core versions. */
@@ -2870,20 +2876,20 @@ static int armUnknownInsn(uint32_t opcode)
     C_FLAG = C_OUT;
 #define C_SETCOND_ADD \
     SET_NZ(res);                 \
-    V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
+    resultV = ADD_OVERFLOW(lhs, rhs, res);              \
     C_FLAG = ADD_CARRY(lhs, rhs, res);
 #define C_SETCOND_SUB \
     SET_NZ(res);                 \
-    V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
+    resultV = SUB_OVERFLOW(lhs, rhs, res);              \
     C_FLAG = SUB_CARRY(lhs, rhs, res);
 
 #define C_SETCOND_ADC \
     SET_NZ(res);                 \
-    V_FLAG = ADD_OVERFLOW(lhs, rhs, res);               \
+    resultV = ADD_OVERFLOW(lhs, rhs, res);              \
     C_FLAG = ADC_CARRY(lhs, rhs, res);
 #define C_SETCOND_SBC \
     SET_NZ(res);                 \
-    V_FLAG = SUB_OVERFLOW(lhs, rhs, res);               \
+    resultV = SUB_OVERFLOW(lhs, rhs, res);              \
     C_FLAG = SBC_CARRY(lhs, rhs, res);
 
 #ifndef ALU_INIT_C
@@ -5128,16 +5134,16 @@ static FORCE_INLINE void armLoop(const int cheats)
 					if (C_FLAG && !Z_FLAG) goto skipped;
 					break;
 				case 0x0A: /* GE */
-					if (N_FLAG != V_FLAG) goto skipped;
+					if (LESS_FLAG) goto skipped;
 					break;
 				case 0x0B: /* LT */
-					if (N_FLAG == V_FLAG) goto skipped;
+					if (!LESS_FLAG) goto skipped;
 					break;
 				case 0x0C: /* GT */
-					if (Z_FLAG || N_FLAG != V_FLAG) goto skipped;
+					if (Z_FLAG || LESS_FLAG) goto skipped;
 					break;
 				case 0x0D: /* LE */
-					if (!Z_FLAG && N_FLAG == V_FLAG) goto skipped;
+					if (!Z_FLAG && !LESS_FLAG) goto skipped;
 					break;
 				case 0x0E:
 					break;
@@ -5178,9 +5184,9 @@ static  int thumbUnknownInsn(uint32_t opcode)
 }
 
 #define ADDCARRY(a, b, c)    C_FLAG = ADD_CARRY(a, b, c)
-#define ADDOVERFLOW(a, b, c) V_FLAG = ADD_OVERFLOW(a, b, c)
+#define ADDOVERFLOW(a, b, c) resultV = ADD_OVERFLOW(a, b, c)
 #define SUBCARRY(a, b, c)    C_FLAG = SUB_CARRY(a, b, c)
-#define SUBOVERFLOW(a, b, c) V_FLAG = SUB_OVERFLOW(a, b, c)
+#define SUBOVERFLOW(a, b, c) resultV = SUB_OVERFLOW(a, b, c)
 
 #ifndef ADD_RD_RS_RN
  #define ADD_RD_RS_RN(N) \
@@ -5326,43 +5332,49 @@ static  int thumbUnknownInsn(uint32_t opcode)
 #ifndef LSL_RD_RM_I5
  #define LSL_RD_RM_I5 \
    {\
-     C_FLAG = (bus.reg[source].I >> (32 - shift)) & 1 ? true : false;\
-     value = bus.reg[source].I << shift;\
+     const uint32_t before = bus.reg[source].I;\
+     C_FLAG = (before >> (32 - shift)) & 1;\
+     value = before << shift;\
    }
 #endif
 #ifndef LSL_RD_RS
  #define LSL_RD_RS \
    {\
-     C_FLAG = (bus.reg[dest].I >> (32 - value)) & 1 ? true : false;\
-     value = bus.reg[dest].I << value;\
+     const uint32_t before = bus.reg[dest].I;\
+     C_FLAG = (before >> (32 - value)) & 1;\
+     value = before << value;\
    }
 #endif
 #ifndef LSR_RD_RM_I5
  #define LSR_RD_RM_I5 \
    {\
-     C_FLAG = (bus.reg[source].I >> (shift - 1)) & 1 ? true : false;\
-     value = bus.reg[source].I >> shift;\
+     const uint32_t before = bus.reg[source].I;\
+     C_FLAG = (before >> (shift - 1)) & 1;\
+     value = before >> shift;\
    }
 #endif
 #ifndef LSR_RD_RS
  #define LSR_RD_RS \
    {\
-     C_FLAG = (bus.reg[dest].I >> (value - 1)) & 1 ? true : false;\
-     value = bus.reg[dest].I >> value;\
+     const uint32_t before = bus.reg[dest].I;\
+     C_FLAG = (before >> (value - 1)) & 1;\
+     value = before >> value;\
    }
 #endif
 #ifndef ASR_RD_RM_I5
  #define ASR_RD_RM_I5 \
    {\
-     C_FLAG = ((int32_t)bus.reg[source].I >> (int)(shift - 1)) & 1 ? true : false;\
-     value = (int32_t)bus.reg[source].I >> (int)shift;\
+     const int32_t before = bus.reg[source].I;\
+     C_FLAG = (before >> (shift - 1)) & 1;\
+     value = before >> shift;\
    }
 #endif
 #ifndef ASR_RD_RS
  #define ASR_RD_RS \
    {\
-     C_FLAG = ((int32_t)bus.reg[dest].I >> (int)(value - 1)) & 1 ? true : false;\
-     value = (int32_t)bus.reg[dest].I >> (int)value;\
+     const int32_t before = bus.reg[dest].I;\
+     C_FLAG = (before >> (value - 1)) & 1;\
+     value = before >> value;\
    }
 #endif
 #ifndef ROR_RD_RS
@@ -6290,25 +6302,25 @@ static  int thumbD9(uint32_t opcode)
 /* BGE offset */
 static  int thumbDA(uint32_t opcode)
 {
-	return (N_FLAG == V_FLAG) ? thumbBranch(opcode) : 0;
+	return (!LESS_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BLT offset */
 static  int thumbDB(uint32_t opcode)
 {
-	return (N_FLAG != V_FLAG) ? thumbBranch(opcode) : 0;
+	return (LESS_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BGT offset */
 static  int thumbDC(uint32_t opcode)
 {
-	return (!Z_FLAG && N_FLAG == V_FLAG) ? thumbBranch(opcode) : 0;
+	return (!Z_FLAG && !LESS_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* BLE offset */
 static  int thumbDD(uint32_t opcode)
 {
-	return (Z_FLAG || N_FLAG != V_FLAG) ? thumbBranch(opcode) : 0;
+	return (Z_FLAG || LESS_FLAG) ? thumbBranch(opcode) : 0;
 }
 
 /* SWI, B, BL ///////////////////////////////////////////////////////////// */
@@ -8158,6 +8170,7 @@ uint32_t myROM[] = {
 /* The flags as they are in savestates */
 static bool savedN;
 static bool savedZ;
+static bool savedV;
 
 static variable_desc saveGameStruct[] = {
 	{ &io_registers[REG_DISPCNT]  , sizeof(uint16_t) },
@@ -8268,7 +8281,7 @@ static variable_desc saveGameStruct[] = {
 	{ &savedN , sizeof(bool) },
 	{ &C_FLAG , sizeof(bool) },
 	{ &savedZ , sizeof(bool) },
-	{ &V_FLAG , sizeof(bool) },
+	{ &savedV , sizeof(bool) },
 	{ &armState , sizeof(bool) },
 	{ &armIrqEnable , sizeof(bool) },
 	{ &bus.armNextPC , sizeof(uint32_t) },
@@ -8385,6 +8398,7 @@ unsigned CPUWriteState(uint8_t* data, unsigned size)
 
 	savedN = N_FLAG != 0;
 	savedZ = Z_FLAG;
+	savedV = V_FLAG != 0;
 	utilWriteDataMem(&data, saveGameStruct);
 
 	utilWriteIntMem(&data, stopState);
@@ -9528,6 +9542,7 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 	utilReadDataMem(&data, saveGameStruct);
 	resultN = savedN ? 0x80000000 : 0;
 	resultZ = !savedZ;
+	SET_V(savedV);
 
 	BOUNDS_CHECK(2 * sizeof(int));
 	stopState = utilReadIntMem(&data) ? true : false;
@@ -10680,7 +10695,8 @@ void CPUReset (void)
 	}
 
 	armState = true;
-	C_FLAG = V_FLAG = false;
+	C_FLAG = false;
+	SET_V(false);
 	SET_NZ(1);
 	UPDATE_REG(0x00, io_registers[REG_DISPCNT]);
 	UPDATE_REG(0x06, io_registers[REG_VCOUNT]);

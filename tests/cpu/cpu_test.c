@@ -145,7 +145,8 @@ static int skips(const uint32_t *code, int words, bool arm, int ticks)
       WRITE32LE(workRAM, 0);
       WRITE32LE(&workRAM[4], 0);
       SET_NZ(1);
-      C_FLAG = V_FLAG = false;
+      C_FLAG = false;
+      SET_V(false);
       start(CODE, arm);
       idleLoops = skip != 0;
       idleReset();
@@ -165,7 +166,7 @@ static int skips(const uint32_t *code, int words, bool arm, int ticks)
       for (i = 0; i < 16; i++)
          reg[skip][i] = bus.reg[i].I;
       time[skip] = cpuTotalTicks;
-      flags[skip] = (N_FLAG ? 8 : 0) | (Z_FLAG ? 4 : 0) | (C_FLAG ? 2 : 0) | V_FLAG;
+      flags[skip] = (N_FLAG ? 8 : 0) | (Z_FLAG ? 4 : 0) | (C_FLAG ? 2 : 0) | (V_FLAG ? 1 : 0);
       prefetch[skip] = bus.busPrefetchCount;
    }
    idleLoops = true;
@@ -199,7 +200,8 @@ static bool same_over_events(bool from_rom)
          bus.reg[i].I = 0;
       bus.reg[1].I = 0x02000000;
       SET_NZ(1);
-      C_FLAG = V_FLAG = false;
+      C_FLAG = false;
+      SET_V(false);
       start(from_rom ? 0x08000200 : CODE, true);
 
       for (k = 0; k < 96; k++)
@@ -348,6 +350,47 @@ static void test_access_ticks(void)
    result("time of memory accesses", bad == 0);
 }
 
+/* All conditions with all flags: mov<cond> r0, #1 in ARM code, and b<cond> over the
+ * next instruction in Thumb code */
+static void test_conditions(void)
+{
+   int flags, cond;
+   int bad = 0;
+
+   for (flags = 0; flags < 16; flags++)
+   {
+      const bool n = (flags & 8) != 0, z = (flags & 4) != 0;
+      const bool c = (flags & 2) != 0, v = (flags & 1) != 0;
+      const bool expect[14] = { z, !z, c, !c, n, !n, v, !v, c && !z, !c || z,
+         n == v, n != v, !z && n == v, z || n != v };
+
+      for (cond = 0; cond < 14; cond++)
+      {
+         int thumb;
+         for (thumb = 0; thumb < 2; thumb++)
+         {
+            WRITE32LE(internalRAM, thumb ? 0xD000 | (cond << 8) :
+                  ((uint32_t)cond << 28) | 0x03A00001);
+            SET_NZ(z ? 0 : 1);
+            resultN = n ? 0x80000000 : 0;
+            C_FLAG = c;
+            SET_V(v);
+            bus.reg[0].I = 0;
+            start(CODE, !thumb);
+            cpuTotalTicks = 0;
+            cpuNextEvent = 1;
+            if (thumb)
+               thumbExecute();
+            else
+               armExecute();
+            bad += expect[cond] != (thumb ? bus.armNextPC == CODE + 4 :
+                  bus.reg[0].I == 1);
+         }
+      }
+   }
+   result("conditions", bad == 0);
+}
+
 int main(void)
 {
    /* ldr r1,[pc,#12] / bx r1 / nop / nop / nop / address */
@@ -466,6 +509,7 @@ int main(void)
 
    test_waiting();
    test_access_ticks();
+   test_conditions();
 
    CPUCleanUp();
    if (failed)
