@@ -3991,7 +3991,7 @@ static INLINE int plainBlockTicks(uint32_t region, int count)
 	  (((address) + 60) >> 24) == ((address) >> 24)) || \
 	 (((address) >> 24) == 6 && ((address) & 0x1FFFF) < 0x18000 - 60))
 
-static int blockLoad(uint32_t list, uint32_t address)
+static NO_INLINE int blockLoadAny(uint32_t list, uint32_t address)
 {
 	int clockTicks = 0;
 	if (list && IS_PLAIN_BLOCK(address, PLAIN_READS))
@@ -4026,7 +4026,8 @@ static int blockLoad(uint32_t list, uint32_t address)
 
 /* The base register is written after the first store, so it is stored as it was
  * only if it is the first one. */
-static int blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t end)
+static NO_INLINE int blockStoreAny(uint32_t list, uint32_t address, uint32_t *base,
+	uint32_t end)
 {
 	int clockTicks = 0;
 	if (list && IS_PLAIN_BLOCK(address, PLAIN_WRITES))
@@ -4063,6 +4064,62 @@ static int blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t 
 		}
 	}
 	return clockTicks;
+}
+
+/* Most blocks are in work RAM, as the stack is: this does not have to look where
+ * each word is. All words take the same time there. */
+#define IS_RAM_BLOCK(list, address) \
+	(((address) >> 25) == 1 && (list) && \
+	 ((address) & 0x7FFF) <= 0x8000 - 16 * 4)
+
+static INLINE int ramBlockTicks(uint32_t region, int count)
+{
+	const int wait = memoryWait32[region];
+	if (bus.busPrefetchCount == 0 && bus.busPrefetchEnable)
+	{
+		const int fetched = wait ? wait * count : count;
+		bus.busPrefetchCount = (fetched < 32) ? (1u << fetched) - 1 : 0xFFFFFFFF;
+	}
+	return count * (wait + 1);
+}
+
+static int blockLoad(uint32_t list, uint32_t address)
+{
+	const uint32_t region = address >> 24;
+	const int count = LIST_COUNT(list);
+	const uint32_t *data;
+
+	if (!IS_RAM_BLOCK(list, address))
+		return blockLoadAny(list, address);
+	data = (const uint32_t *)&map[region].address[address & map[region].mask];
+	do
+	{
+		bus.reg[CTZ_U32(list)].I = READ32LE(data);
+		data++;
+		list &= list - 1;
+	} while (list);
+	return ramBlockTicks(region, count);
+}
+
+static int blockStore(uint32_t list, uint32_t address, uint32_t *base, uint32_t end)
+{
+	const uint32_t region = address >> 24;
+	const int count = LIST_COUNT(list);
+	uint32_t *data;
+
+	/* PC is stored as 4 more, which is rare */
+	if (!IS_RAM_BLOCK(list, address) || (list & 0x8000))
+		return blockStoreAny(list, address, base, end);
+	data = (uint32_t *)&map[region].address[address & map[region].mask];
+	WRITE32LE(data, bus.reg[CTZ_U32(list)].I);
+	data++;
+	*base = end;
+	while ((list &= list - 1) != 0)
+	{
+		WRITE32LE(data, bus.reg[CTZ_U32(list)].I);
+		data++;
+	}
+	return ramBlockTicks(region, count);
 }
 
 /* Load/store ///////////////////////////////////////////////////////////// */
