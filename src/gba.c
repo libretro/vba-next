@@ -7467,14 +7467,21 @@ static const uint8_t obj_sizes[4][4][2] = {
 #define OBJ_NO_MOSAIC 0x00020000
 #define OBJ_PRIORITY  0x0E000000
 
+/* Where seen has the pixels of all priorities */
+#define OBJ_ALL 4
+
 /* The objects of a line */
 typedef struct
 {
-	uint32_t pixels[240];    /* Color and flags. Bit 31 is set without any. */
+	uint32_t pixels[240];    /* Color and flags. Only with mosaic bit 31 is set
+	                          * without any, and the priority is the one it has. */
 	uint8_t window[240];     /* Whether it is in the object window */
 	uint32_t blocks[4];      /* For each priority, a bit for each 8 pixels, set if
 	                          * they can have objects of it. Without any object
-	                          * pixels has nothing at all. */
+	                          * pixels and seen have nothing at all. */
+	uint32_t seen[OBJ_ALL + 1][32]; /* 4 bits for each pixel as those in mix_line,
+	                          * set if there is an object: for each priority, and
+	                          * for all of them */
 	bool semi;               /* Whether there are semi-transparent ones */
 } obj_line;
 
@@ -7483,6 +7490,7 @@ typedef struct
 {
 	uint32_t *pixels;        /* The line of objects */
 	uint8_t *window;         /* The line of the object window */
+	uint32_t *seen;          /* Those of the line of objects */
 	const uint16_t *palette;
 	uint32_t prio;           /* The flags of its pixels */
 	int left;                /* Where the object starts: from -127 to 239 */
@@ -7502,13 +7510,59 @@ typedef struct
 
 #define OBJ_VRAM(offset) (&vram[0x10000 + ((offset) & 0x7FFF)])
 
+/* Turns 4 pixels of 8 bits, or pairs of them of 4 bits, around */
+#define SWAP_PIXELS8(pixels) \
+	(((pixels) >> 24) | (((pixels) >> 8) & 0xFF00) | \
+	(((pixels) & 0xFF00) << 8) | ((pixels) << 24))
+
+/* What an object can have behind it: nothing that has a lower priority, such
+ * objects, or anything while there is mosaic */
+#define BEHIND_NONE    0
+#define BEHIND_OBJECTS 1
+#define BEHIND_MOSAIC  2
+
 /* Draws a pixel in the line of objects, or in the object window. Objects come
  * from the first to the last one, so one with the same priority as the pixel is
  * below it. Transparent pixels, also those of the window, give their priority and
- * mosaic to the object behind them: behind is not set if that can not be seen. */
+ * mosaic to the object behind them. That can only be seen where there is an object,
+ * unless there is mosaic: then the flags are kept in all pixels, and not in seen. */
 static FORCE_INLINE void objPixel(const int window, const int behind,
 	const obj_pos *obj, int x, uint32_t color)
 {
+	if(behind != BEHIND_MOSAIC)
+	{
+		const uint32_t priority = obj->prio >> 25;
+		const uint32_t pixel = 0xFU << ((x & 7) * 4);
+		uint32_t *seen = &obj->seen[(x + 8) >> 3];
+		uint32_t i;
+
+		if(window && color)
+			obj->window[x] = 1;
+		if(window ? (!behind || color) : (!behind && !color))
+			return;
+		if(!behind)
+		{
+			if(seen[OBJ_ALL * 32] & pixel)
+				return;
+		}
+		else
+		{
+			if(!color && !(seen[OBJ_ALL * 32] & pixel))
+				return;
+			for(i = 0; i <= priority; i++)
+				if(seen[i * 32] & pixel)
+					return;
+			for(; i < OBJ_ALL; i++)
+				seen[i * 32] &= ~pixel;
+		}
+		seen[priority * 32] |= pixel;
+		if(color)
+		{
+			seen[OBJ_ALL * 32] |= pixel;
+			obj->pixels[x] = obj->palette[color] | obj->prio;
+		}
+		return;
+	}
 	if(color)
 	{
 		if(window)
@@ -7522,6 +7576,136 @@ static FORCE_INLINE void objPixel(const int window, const int behind,
 		if(obj->prio < (pixel & 0xFE000000))
 			obj->pixels[x] = (pixel & ~(OBJ_PRIORITY | OBJ_NO_MOSAIC)) |
 				(obj->prio & ~OBJ_SEMI);
+	}
+}
+
+/* Sets 4 bits for each pixel that is not 0, of 8 with 4 bits or 4 with 8 bits */
+static FORCE_INLINE uint32_t seenPixels4(uint32_t pixels)
+{
+	pixels |= pixels >> 1;
+	return ((pixels | (pixels >> 2)) & 0x11111111) * 15;
+}
+
+static FORCE_INLINE uint32_t seenPixels8(uint32_t pixels)
+{
+	pixels = ((((pixels & 0x7F7F7F7F) + 0x7F7F7F7F) | pixels) >> 7) & 0x01010101;
+	pixels = (pixels | (pixels >> 4)) & 0x00110011;
+	return ((pixels | (pixels >> 8)) & 0x1111) * 15;
+}
+
+/* 8 pixels from any place of the line in what covers it, and to there */
+#define SEEN_LOAD(from) \
+	(((from)[0] >> shift) | (((from)[1] << 1) << (31 - shift)))
+#define SEEN_SET(to, bits) \
+	(to)[0] |= (bits) << shift; \
+	(to)[1] |= ((bits) >> 1) >> (31 - shift)
+#define SEEN_CLEAR(to, bits) \
+	(to)[0] &= ~((bits) << shift); \
+	(to)[1] &= ~(((bits) >> 1) >> (31 - shift))
+
+#define SEEN_PIXEL4(n) \
+	if((left >> ((n) * 4)) & 0xF) \
+		line[n] = palette[(left >> ((n) * 4)) & 0xF] | prio
+#define SEEN_PIXEL8(n, colors) \
+	if(opaque & (0xFU << ((n) * 4))) \
+		line[n] = palette[((colors) >> (((n) & 3) * 8)) & 0xFF] | prio
+
+/* An object without rotation nor mosaic. This looks at 8 pixels at once. Those out
+ * of the line are there already, with the best priority. */
+static FORCE_INLINE void drawObjTiles(const int behind, const int bpp8,
+	const obj_pos *obj)
+{
+	const uint32_t size = bpp8 ? 64 : 32;
+	const uint32_t step = obj->flip ? 0u - size : size;
+	const uint32_t shift = (obj->left & 7) * 4;
+	const uint32_t prio = obj->prio;
+	const uint32_t priority = prio >> 25;
+	const uint16_t *palette = obj->palette;
+	const bool flip = obj->flip;
+	const int end = obj->end;
+	const uint32_t first = (uint32_t)(obj->start - obj->left) >> 3;
+	int x = obj->left + (int)(first << 3);
+	uint32_t *all = &obj->seen[OBJ_ALL * 32 + ((x + 8) >> 3)];
+	uint32_t *same = all - (OBJ_ALL - priority) * 32;
+	uint32_t tile = obj->tile + (obj->row >> 3) * obj->pitch +
+		(obj->row & 7) * (bpp8 ? 8 : 4) + first * step +
+		(flip ? ((obj->width >> 3) - 1) * size : 0);
+
+	for(; x < end; x += 8, all++, same++, tile += step)
+	{
+		const uint32_t there = SEEN_LOAD(all);
+		const uint8_t *data = OBJ_VRAM(tile);
+		uint32_t *line;
+		uint32_t left, opaque;
+		uint32_t right = 0;
+
+		if(!behind && there == 0xFFFFFFFF)
+			continue;
+		left = READ32LE(&data[0]);
+		if(bpp8)
+			right = READ32LE(&data[4]);
+		if(!(left | right) && !(behind && there))
+			continue;
+		if(bpp8)
+		{
+			if(flip)
+			{
+				const uint32_t other = left;
+				left = SWAP_PIXELS8(right);
+				right = SWAP_PIXELS8(other);
+			}
+			opaque = seenPixels8(left) | (seenPixels8(right) << 16);
+		}
+		else
+		{
+			if(flip)
+			{
+				left = ((left >> 4) & 0x0F0F0F0F) | ((left & 0x0F0F0F0F) << 4);
+				left = SWAP_PIXELS8(left);
+			}
+			opaque = seenPixels4(left);
+		}
+
+		if(behind && there)
+		{
+			/* Those with a lower priority get the one of this object */
+			uint32_t *other = all - OBJ_ALL * 32;
+			uint32_t above = 0;
+			uint32_t moved;
+
+			for(; other <= same; other += 32)
+				above |= SEEN_LOAD(other);
+			moved = (opaque | there) & ~above;
+			opaque &= ~above;
+			for(; other < all; other += 32)
+			{
+				SEEN_CLEAR(other, moved);
+			}
+			SEEN_SET(same, moved);
+		}
+		else
+		{
+			opaque &= ~there;
+			SEEN_SET(same, opaque);
+		}
+		if(!opaque)
+			continue;
+		SEEN_SET(all, opaque);
+
+		line = obj->pixels + x;
+		if(bpp8)
+		{
+			SEEN_PIXEL8(0, left);  SEEN_PIXEL8(1, left);
+			SEEN_PIXEL8(2, left);  SEEN_PIXEL8(3, left);
+			SEEN_PIXEL8(4, right); SEEN_PIXEL8(5, right);
+			SEEN_PIXEL8(6, right); SEEN_PIXEL8(7, right);
+		}
+		else
+		{
+			left &= opaque;
+			SEEN_PIXEL4(0); SEEN_PIXEL4(1); SEEN_PIXEL4(2); SEEN_PIXEL4(3);
+			SEEN_PIXEL4(4); SEEN_PIXEL4(5); SEEN_PIXEL4(6); SEEN_PIXEL4(7);
+		}
 	}
 }
 
@@ -7664,6 +7848,8 @@ static void drawObj##window##behind##bpp8(const obj_pos *at, bool affine) \
 	const obj_pos obj = *at; \
 	if(affine) \
 		drawObjAffine(window, behind, bpp8, &obj); \
+	else if(!window && behind != BEHIND_MOSAIC) \
+		drawObjTiles(behind, bpp8, &obj); \
 	else \
 		drawObjRow(window, behind, bpp8, &obj); \
 }
@@ -7672,16 +7858,22 @@ DRAW_OBJ(0, 0, 0)
 DRAW_OBJ(0, 0, 1)
 DRAW_OBJ(0, 1, 0)
 DRAW_OBJ(0, 1, 1)
+DRAW_OBJ(0, 2, 0)
+DRAW_OBJ(0, 2, 1)
 DRAW_OBJ(1, 0, 0)
 DRAW_OBJ(1, 0, 1)
 DRAW_OBJ(1, 1, 0)
 DRAW_OBJ(1, 1, 1)
+DRAW_OBJ(1, 2, 0)
+DRAW_OBJ(1, 2, 1)
 
 typedef void (*draw_obj_t)(const obj_pos *at, bool affine);
 
-static const draw_obj_t drawObj[2][2][2] = {
-	{ { drawObj000, drawObj001 }, { drawObj010, drawObj011 } },
-	{ { drawObj100, drawObj101 }, { drawObj110, drawObj111 } }
+static const draw_obj_t drawObj[2][3][2] = {
+	{ { drawObj000, drawObj001 }, { drawObj010, drawObj011 },
+	  { drawObj020, drawObj021 } },
+	{ { drawObj100, drawObj101 }, { drawObj110, drawObj111 },
+	  { drawObj120, drawObj121 } }
 };
 
 /* Horizontal mosaic applies to the line of objects, not to each of them: a pixel
@@ -7713,6 +7905,24 @@ static void mosaicObjects(obj_line *line, uint32_t step)
 	/* The priorities may have moved */
 	for(x = 0; x < 4; x++)
 		line->blocks[x] = blocks;
+}
+
+/* Sets seen from the priorities that pixels have */
+static void findSeen(obj_line *line)
+{
+	uint32_t blocks = line->blocks[0] | line->blocks[1] | line->blocks[2] |
+		line->blocks[3];
+	const uint32_t *pixels = line->pixels;
+	uint32_t block, x;
+
+	for(block = 1; blocks; block++, blocks >>= 1, pixels += 8)
+	{
+		if(!(blocks & 1))
+			continue;
+		for(x = 0; x < 8; x++)
+			if(!(pixels[x] & 0x80000000))
+				line->seen[(pixels[x] >> 25) & 3][block] |= 0xFU << (x * 4);
+	}
 }
 
 /* Which objects are in each line, by where they are vertically: most are not in
@@ -7812,6 +8022,7 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 
 	obj.pixels = line->pixels;
 	obj.window = line->window;
+	obj.seen = line->seen[0];
 
 	objects = findObjects(&OBJ_INDEX, OAM_U16, vcount);
 	found = objects[0];
@@ -7829,7 +8040,7 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		uint32_t bpp8;
 		uint32_t priority;
 		bool affine;
-		bool behind;
+		int behind;
 		int cost;
 
 		while(!found && (i & ~31) < 96)
@@ -7929,7 +8140,8 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		obj.prio = (priority << 25) | (mode == 1 ? OBJ_SEMI : 0) |
 			((a0 & 0x1000) && mode != 2 ? 0 : OBJ_NO_MOSAIC);
 		obj.palette = &PAL_U16[bpp8 ? 256 : 256 + (a2 >> 12) * 16];
-		behind = lowest > priority + 1 || mosaicX > 1;
+		behind = (mosaicX > 1) ? BEHIND_MOSAIC :
+			(lowest > priority + 1) ? BEHIND_OBJECTS : BEHIND_NONE;
 
 		if(mode == 2 && windows)
 		{
@@ -7947,7 +8159,11 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		{
 			if(!cleared && (mode != 2 || behind))
 			{
-				memset(line->pixels, -1, sizeof(line->pixels));
+				if(mosaicX > 1)
+					memset(line->pixels, -1, sizeof(line->pixels));
+				memset(line->seen, 0, sizeof(line->seen));
+				line->seen[0][0] = line->seen[0][31] = 0xFFFFFFFF;
+				line->seen[OBJ_ALL][0] = line->seen[OBJ_ALL][31] = 0xFFFFFFFF;
 				cleared = true;
 			}
 			drawObj[mode == 2][behind][bpp8](&obj, affine);
@@ -7967,8 +8183,12 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		budget -= affine ? 10 + cost * 2 : cost;
 	}
 
-	if(mosaic && mosaicX > 1)
-		mosaicObjects(line, mosaicX);
+	if(mosaicX > 1)
+	{
+		if(mosaic)
+			mosaicObjects(line, mosaicX);
+		findSeen(line);
+	}
 }
 
 /*============================================================
@@ -8731,23 +8951,22 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 {
 	const mix_row line = mixRow(mix, 0);
 	uint32_t blocks = obj->blocks[priority];
-	uint32_t x;
-	uint32_t end;
+	const uint32_t *next = obj->seen[priority];
+	uint32_t start;
 
-	for(end = 8; blocks; blocks >>= 1, end += 8)
+	for(start = 0; blocks; blocks >>= 1, start += 8)
 	{
+		uint32_t seen = *++next;
+		uint32_t x;
+
 		if(!(blocks & 1))
 			continue;
-		for(x = end - 8; x < end; x++)
+		for(x = start; seen; seen >>= 4, x++)
 		{
-			const uint32_t pixel = obj->pixels[x];
-			if((pixel >> 25) != priority)
+			uint32_t pixel;
+			if(!(seen & 1))
 				continue;
-			if(kind == MIX_FRONT)
-			{
-				frontPixel(mix, x, pixel & 0xFFFF);
-				continue;
-			}
+			pixel = obj->pixels[x];
 			/* Those that are semi-transparent blend whatever windows say */
 			if(kind != MIX_BLEND)
 				mixPixel(kind, windows, &line, x, pixel & 0xFFFF, bits |
@@ -8766,6 +8985,32 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 				mixPixel(MIX_TOP, windows, &line, x, pixel & 0xFFFF, bits,
 					LayerMask_OBJ);
 		}
+	}
+}
+
+/* The same from front to back */
+#define FRONT_OBJECT(n) \
+	if(seen & (0xFU << ((n) * 4))) \
+		line[n] = (uint16_t)pixels[n]
+
+static FORCE_INLINE void frontObjects(mix_line *mix, const obj_line *obj,
+	uint32_t priority)
+{
+	const uint32_t blocks = obj->blocks[priority];
+	uint32_t block;
+
+	for(block = 0; blocks >> block; block++)
+	{
+		const uint32_t seen = obj->seen[priority][block + 1] &
+			~mix->covered[block + 1];
+		const uint32_t *pixels = &obj->pixels[block * 8];
+		uint16_t *line = &mix->line[block * 8];
+
+		if(!((blocks >> block) & 1) || !seen)
+			continue;
+		mix->covered[block + 1] |= seen;
+		FRONT_OBJECT(0); FRONT_OBJECT(1); FRONT_OBJECT(2); FRONT_OBJECT(3);
+		FRONT_OBJECT(4); FRONT_OBJECT(5); FRONT_OBJECT(6); FRONT_OBJECT(7);
 	}
 }
 
@@ -8993,7 +9238,7 @@ static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mi
 		{
 			if(hidden & LayerMask_OBJ)
 				hideLayer(&front, mix->covered, LayerMask_OBJ);
-			mixObjects(MIX_FRONT, 0, mix, obj, priority, 0, 0);
+			frontObjects(mix, obj, priority);
 			if(hidden & LayerMask_OBJ)
 				showLayer(&front, mix->covered);
 		}
