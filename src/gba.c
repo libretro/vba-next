@@ -6480,8 +6480,9 @@ static void thumbExecute(void)
  * layers that are there take time.
  *
  * Without color effects the layers are painted into the line of the picture. With
- * them, each pixel is a color with the bits below, and the pixel that a layer
- * covers may have to be kept as well, in "below". */
+ * them, each pixel is a color with the bits below. A layer can blend with what is
+ * there when it is painted. But if a layer above it has to blend with its color as
+ * it was, the pixel that a layer covers is kept in "below" to do it at the end. */
 #define MIX_TARGET1  0x10000  /* The layer is a 1st target of the effect */
 #define MIX_TARGET2  0x20000  /* The layer is a 2nd target */
 #define MIX_SEMI     0x40000  /* It is of a semi-transparent object */
@@ -6492,13 +6493,16 @@ typedef struct
 	uint32_t below[240];
 	uint8_t mask[240];       /* What windows enable for each pixel */
 	uint16_t *line;          /* The line of the picture */
+	uint32_t blend_a;        /* The factors of a 1st and a 2nd target, of 16 */
+	uint32_t blend_b;
 } mix_line;
 
-/* What is painted: the line of the picture, the pixels on top, or these with the
- * ones below */
+/* What is painted: the line of the picture, the pixels on top, these with the
+ * ones below, or a blend with the pixels on top */
 #define MIX_LINE  0
 #define MIX_TOP   1
 #define MIX_BELOW 2
+#define MIX_BLEND 3
 
 /* The pixels from some place in the line */
 typedef struct
@@ -6507,6 +6511,8 @@ typedef struct
 	uint32_t *top;
 	uint32_t *below;
 	const uint8_t *mask;
+	uint32_t blend_a;
+	uint32_t blend_b;
 } mix_row;
 
 static FORCE_INLINE mix_row mixRow(mix_line *mix, uint32_t x)
@@ -6516,6 +6522,8 @@ static FORCE_INLINE mix_row mixRow(mix_line *mix, uint32_t x)
 	row.top = &mix->top[x];
 	row.below = &mix->below[x];
 	row.mask = &mix->mask[x];
+	row.blend_a = mix->blend_a;
+	row.blend_b = mix->blend_b;
 	return row;
 }
 
@@ -6534,6 +6542,12 @@ static FORCE_INLINE void mixPixel(const int kind, const int windows,
 	}
 	if(kind == MIX_BELOW)
 		row->below[x] = row->top[x];
+	if(kind == MIX_BLEND)
+	{
+		const uint32_t below = row->top[x];
+		if((below & MIX_TARGET2) && (!windows || (row->mask[x] & LayerMask_SFX)))
+			color = gfxAlphaBlend(color, below, row->blend_a, row->blend_b);
+	}
 	row->top[x] = color | bits;
 }
 
@@ -6713,15 +6727,18 @@ DRAW_TEXT(1, 0)
 DRAW_TEXT(1, 1)
 DRAW_TEXT(2, 0)
 DRAW_TEXT(2, 1)
+DRAW_TEXT(3, 0)
+DRAW_TEXT(3, 1)
 
 typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
 	uint32_t bits, uint32_t bit);
 
-static const draw_text_t drawText[3][2] = {
+static const draw_text_t drawText[4][2] = {
 	{ drawText00, drawText01 },
 	{ drawText10, drawText11 },
-	{ drawText20, drawText21 }
+	{ drawText20, drawText21 },
+	{ drawText30, drawText31 }
 };
 
 static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
@@ -6971,26 +6988,35 @@ DRAW_AFFINE(0, 1, 0)
 DRAW_AFFINE(0, 1, 1)
 DRAW_AFFINE(0, 2, 0)
 DRAW_AFFINE(0, 2, 1)
+DRAW_AFFINE(0, 3, 0)
+DRAW_AFFINE(0, 3, 1)
 DRAW_AFFINE(1, 0, 0)
 DRAW_AFFINE(1, 0, 1)
 DRAW_AFFINE(1, 1, 0)
 DRAW_AFFINE(1, 1, 1)
 DRAW_AFFINE(1, 2, 0)
 DRAW_AFFINE(1, 2, 1)
+DRAW_AFFINE(1, 3, 0)
+DRAW_AFFINE(1, 3, 1)
 DRAW_AFFINE(2, 0, 0)
 DRAW_AFFINE(2, 0, 1)
 DRAW_AFFINE(2, 1, 0)
 DRAW_AFFINE(2, 1, 1)
 DRAW_AFFINE(2, 2, 0)
 DRAW_AFFINE(2, 2, 1)
+DRAW_AFFINE(2, 3, 0)
+DRAW_AFFINE(2, 3, 1)
 
 typedef void (*draw_affine_t)(mix_line *mix, const affine_pos *at,
 	uint32_t mosaicX, const uint16_t *palette, uint32_t bits, uint32_t bit);
 
-static const draw_affine_t drawAffine[3][3][2] = {
-	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 }, { drawAffine020, drawAffine021 } },
-	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 }, { drawAffine120, drawAffine121 } },
-	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 }, { drawAffine220, drawAffine221 } }
+static const draw_affine_t drawAffine[3][4][2] = {
+	{ { drawAffine000, drawAffine001 }, { drawAffine010, drawAffine011 },
+	  { drawAffine020, drawAffine021 }, { drawAffine030, drawAffine031 } },
+	{ { drawAffine100, drawAffine101 }, { drawAffine110, drawAffine111 },
+	  { drawAffine120, drawAffine121 }, { drawAffine130, drawAffine131 } },
+	{ { drawAffine200, drawAffine201 }, { drawAffine210, drawAffine211 },
+	  { drawAffine220, drawAffine221 }, { drawAffine230, drawAffine231 } }
 };
 
 /* A reference point register: 20.8 bits, signed */
@@ -8353,9 +8379,24 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 		for(x = end - 8; x < end; x++)
 		{
 			const uint32_t pixel = obj->pixels[x];
-			if((pixel >> 25) == priority)
+			if((pixel >> 25) != priority)
+				continue;
+			/* Those that are semi-transparent blend whatever windows say */
+			if(kind != MIX_BLEND)
 				mixPixel(kind, windows, &line, x, pixel & 0xFFFF, bits |
 					((kind == MIX_BELOW && (pixel & OBJ_SEMI)) ? semi : 0),
+					LayerMask_OBJ);
+			else if(pixel & OBJ_SEMI)
+			{
+				if(!windows || (line.mask[x] & LayerMask_OBJ))
+					mixPixel(MIX_BLEND, 0, &line, x, pixel & 0xFFFF, bits,
+						LayerMask_OBJ);
+			}
+			else if(bits & MIX_TARGET1)
+				mixPixel(MIX_BLEND, windows, &line, x, pixel & 0xFFFF, bits,
+					LayerMask_OBJ);
+			else
+				mixPixel(MIX_TOP, windows, &line, x, pixel & 0xFFFF, bits,
 					LayerMask_OBJ);
 		}
 	}
@@ -8445,6 +8486,38 @@ static FORCE_INLINE void mixEffects(const int effect, const int windows,
 	}
 }
 
+/* Whether layers can blend when they are painted: not if one that blends is below
+ * another one that does. That needs its color as it was, if it is a 2nd target.
+ * Objects are not below each other, as only one is seen in each pixel. */
+static bool canBlendEarly(uint32_t blending, uint32_t below, uint32_t layers,
+	const uint16_t *control, const obj_line *obj)
+{
+	uint32_t done = 0;
+	int priority, layer;
+
+	if(!(blending & below) || !(blending & (blending - 1)))
+		return true;
+	for(priority = 3; priority >= 0; priority--)
+	{
+		for(layer = Layer_BG3; layer >= Layer_BG0; layer--)
+		{
+			const uint32_t bit = 1 << layer;
+			if(!(layers & blending & bit) || (control[layer] & 3) != priority)
+				continue;
+			if(done)
+				return false;
+			done |= below & bit;
+		}
+		if(obj->blocks[priority] && (blending & LayerMask_OBJ))
+		{
+			if(done & ~LayerMask_OBJ)
+				return false;
+			done |= below & LayerMask_OBJ;
+		}
+	}
+	return true;
+}
+
 /*
 Draws a line of any mode. type is 0 without effects nor windows, 1 with effects
 and 2 with windows.
@@ -8470,6 +8543,8 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t brightness;
 	uint32_t blend_a, blend_b;
 	uint32_t visible;
+	uint32_t blending = 0;   /* The layers that blend, objects only where set */
+	bool early = false;
 	bool semi;
 	bool mixed;
 	bool fade;
@@ -8533,6 +8608,15 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	fade = effect >= SpecialEffect_Brightness_Increase && !windows && !semi &&
 		targets == visible;
 	mixed = semi || (targets && !fade);
+	/* With a change of brightness that has to be done at the end too */
+	if(mixed && effect < SpecialEffect_Brightness_Increase)
+	{
+		blending = (targets & ~(1 << 5)) | (semi ? LayerMask_OBJ : 0);
+		early = canBlendEarly(blending, RENDERER_BLDMOD >> 8, layers,
+			&RENDERER_IO_REGISTERS[REG_BG0CNT], &obj);
+	}
+	mix.blend_a = blend_a;
+	mix.blend_b = blend_b;
 	backdrop = PAL_U16[0] | bits[5];
 	if(mixed)
 	{
@@ -8545,7 +8629,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 			lineMix[x] = (uint16_t)backdrop;
 	}
 	/* Nothing is below the backdrop */
-	if(effect == SpecialEffect_Alpha_Blending && (targets & (1 << 5)))
+	if(!early && effect == SpecialEffect_Alpha_Blending && (targets & (1 << 5)))
 		memset(mix.below, 0, sizeof(mix.below));
 
 	for(priority = 3; priority >= 0; priority--)
@@ -8559,7 +8643,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 				continue;
 
 			kind = !mixed ? MIX_LINE : (effect == SpecialEffect_Alpha_Blending &&
-				(targets & (1 << layer))) ? MIX_BELOW : MIX_TOP;
+				(targets & (1 << layer))) ? (early ? MIX_BLEND : MIX_BELOW) : MIX_TOP;
 			if(affine & (1 << layer))
 				gfxDrawAffineScreen(layer, renderer_idx, mode, &mix, kind, windows,
 					bits[layer]);
@@ -8574,6 +8658,9 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 				mixObjects(MIX_LINE, 1, &mix, &obj, priority, 0, 0);
 			else if(!mixed)
 				mixObjects(MIX_LINE, 0, &mix, &obj, priority, 0, 0);
+			else if(early && (blending & LayerMask_OBJ))
+				mixObjects(MIX_BLEND, windows, &mix, &obj, priority,
+					bits[Layer_OBJ], 0);
 			else if(semi || (effect == SpecialEffect_Alpha_Blending &&
 				(targets & LayerMask_OBJ)))
 				mixObjects(MIX_BELOW, windows, &mix, &obj, priority, bits[Layer_OBJ],
@@ -8584,7 +8671,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		}
 	}
 
-	if(mixed)
+	if(mixed && !early)
 	{
 		switch(effect)
 		{
