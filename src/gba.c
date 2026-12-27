@@ -7040,6 +7040,37 @@ static FORCE_INLINE void drawAffineRow(const int kind, const int windows,
 	}
 }
 
+/* Finds the part of a line, from *from to *to, that is within a size (in 1/256 of a
+ * pixel) in one direction: it starts at "at" and moves by step for each pixel. */
+static void clipAffine(int at, int step, int size, int *from, int *to)
+{
+	int first = 0;
+	int end = 240;
+
+	if(step > 0)
+	{
+		if(at < 0)
+			first = (step - 1 - at) / step;
+		end = (at < size) ? (size - 1 - at) / step + 1 : 0;
+	}
+	else if(step < 0)
+	{
+		step = -step;
+		if(at >= size)
+			first = (at - size) / step + 1;
+		end = (at >= 0) ? at / step + 1 : 0;
+	}
+	else if(at < 0 || at >= size)
+		end = 0;
+
+	if(*from < first)
+		*from = first;
+	if(*to > end)
+		*to = end;
+}
+
+/* Paints a line, or the part of it that is within the background, so that no pixel
+ * has to look if it is. */
 static FORCE_INLINE void drawAffineLine(const int kind, const int windows,
 	const int shape, mix_line *mix, const affine_pos *pos, uint32_t mosaicX,
 	const uint16_t *palette, uint32_t bits, uint32_t bit)
@@ -7051,18 +7082,17 @@ static FORCE_INLINE void drawAffineLine(const int kind, const int windows,
 	const int dy = pos->dy;
 	int at_x = pos->x;
 	int at_y = pos->y;
+	bool within;
 	uint32_t color;
 	int x = 0;
-
-	if(dy == 0 && !pos->wrap && (uint32_t)(at_y >> 8) >= height)
-		return;
+	int end = 240;
 
 	if(mosaicX > 1)
 	{
 		/* The first pixel of each step is seen in all of it */
 		while(x < 240)
 		{
-			const int end = (x + (int)mosaicX < 240) ? x + (int)mosaicX : 240;
+			const int stop = (x + (int)mosaicX < 240) ? x + (int)mosaicX : 240;
 			uint32_t px = (uint32_t)(at_x >> 8);
 			uint32_t py = (uint32_t)(at_y >> 8);
 			if(pos->wrap)
@@ -7072,57 +7102,96 @@ static FORCE_INLINE void drawAffineLine(const int kind, const int windows,
 			}
 			if(px < width && py < height &&
 				affinePixel(shape, pos, palette, px, py, &color))
-				for(; x < end; x++)
+				for(; x < stop; x++)
 					mixPixel(kind, windows, &line, x, color, bits, bit);
-			x = end;
+			x = stop;
 			at_x += dx * (int)mosaicX;
 			at_y += dy * (int)mosaicX;
 		}
+		return;
 	}
-	else if(dy == 0 && dx == 0x100)
-		drawAffineRow(kind, windows, shape, mix, pos, palette, bits, bit);
-	else if(shape == AFFINE_TILES && pos->wrap)
+
+	if(dy == 0 && dx == 0x100)
 	{
-		for(; x < 240; x++)
+		if(pos->wrap || (uint32_t)(at_y >> 8) < height)
+			drawAffineRow(kind, windows, shape, mix, pos, palette, bits, bit);
+		return;
+	}
+
+	/* If both ends are within it, then all that is between them is. */
+	within = (uint32_t)(at_x >> 8) < width && (uint32_t)(at_y >> 8) < height &&
+		(uint32_t)((at_x + dx * 239) >> 8) < width &&
+		(uint32_t)((at_y + dy * 239) >> 8) < height;
+	if(!within && !pos->wrap)
+	{
+		clipAffine(at_x, dx, (int)(width << 8), &x, &end);
+		clipAffine(at_y, dy, (int)(height << 8), &x, &end);
+		if(x >= end)
+			return;
+		at_x += dx * x;
+		at_y += dy * x;
+	}
+
+	if(shape == AFFINE_TILES)
+	{
+		/* Without wrapping these do nothing, but it takes no more time. */
+		const uint32_t mask_x = width - 1;
+		const uint32_t mask_y = height - 1;
+		const uint32_t shift = pos->shift;
+		const uint8_t *data = pos->data;
+		const uint8_t *map = pos->map;
+
+		if(dy == 0)
 		{
-			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8) & (width - 1),
-				(uint32_t)(at_y >> 8) & (height - 1), &color))
-				mixPixel(kind, windows, &line, x, color, bits, bit);
-			at_x += dx;
-			at_y += dy;
+			/* Only scaled: it is always the same row */
+			const uint32_t y = (uint32_t)(at_y >> 8) & mask_y;
+			map += (y >> 3) << shift;
+			data += (y & 7) * 8;
+			for(; x < end; x++, at_x += dx)
+			{
+				const uint32_t px = (uint32_t)(at_x >> 8) & mask_x;
+				const uint32_t index = data[map[px >> 3] * 64 + (px & 7)];
+				if(index)
+					mixPixel(kind, windows, &line, x, palette[index], bits, bit);
+			}
+		}
+		else if(within || !pos->wrap)
+		{
+			for(; x < end; x++, at_x += dx, at_y += dy)
+			{
+				const uint32_t tile = map[(at_x >> 11) + ((at_y >> 11) << shift)];
+				const uint32_t index = data[tile * 64 + ((at_y >> 5) & 0x38) +
+					((at_x >> 8) & 7)];
+				if(index)
+					mixPixel(kind, windows, &line, x, palette[index], bits, bit);
+			}
+		}
+		else
+		{
+			for(; x < end; x++, at_x += dx, at_y += dy)
+			{
+				const uint32_t px = (uint32_t)(at_x >> 8) & mask_x;
+				const uint32_t py = (uint32_t)(at_y >> 8) & mask_y;
+				const uint32_t tile = map[(px >> 3) + ((py >> 3) << shift)];
+				const uint32_t index = data[tile * 64 + (py & 7) * 8 + (px & 7)];
+				if(index)
+					mixPixel(kind, windows, &line, x, palette[index], bits, bit);
+			}
 		}
 	}
-	else if(dy == 0 && dx > 0)
+	else if(dy == 0)
 	{
-		/* Only scaled: the part of the line within it is known */
-		int end = ((int)(width << 8) - at_x + dx - 1) / dx;
-		if(end > 240)
-			end = 240;
-		if(at_x < 0)
-		{
-			x = (dx - 1 - at_x) / dx;
-			at_x += dx * x;
-		}
-		for(; x < end; x++)
-		{
-			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8),
-				(uint32_t)(at_y >> 8), &color))
+		const uint32_t y = (uint32_t)(at_y >> 8);
+		for(; x < end; x++, at_x += dx)
+			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8), y, &color))
 				mixPixel(kind, windows, &line, x, color, bits, bit);
-			at_x += dx;
-		}
 	}
 	else
 	{
-		for(; x < 240; x++)
-		{
-			const uint32_t px = (uint32_t)(at_x >> 8);
-			const uint32_t py = (uint32_t)(at_y >> 8);
-			if(px < width && py < height &&
-				affinePixel(shape, pos, palette, px, py, &color))
+		for(; x < end; x++, at_x += dx, at_y += dy)
+			if(affinePixel(shape, pos, palette, (uint32_t)(at_x >> 8),
+				(uint32_t)(at_y >> 8), &color))
 				mixPixel(kind, windows, &line, x, color, bits, bit);
-			at_x += dx;
-			at_y += dy;
-		}
 	}
 }
 
@@ -7432,7 +7501,11 @@ static FORCE_INLINE void drawObjRow(const int window, const int behind,
 	}
 }
 
-/* An object with rotation and scaling */
+/* An object with rotation and scaling. The part of the line that is within it has
+ * no gaps: look for its ends first, and not in each pixel. */
+#define WITHIN_OBJ(at_x, at_y) \
+	((uint32_t)((at_x) >> 8) < width && (uint32_t)((at_y) >> 8) < height)
+
 static FORCE_INLINE void drawObjAffine(const int window, const int behind,
 	const int bpp8, const obj_pos *obj)
 {
@@ -7440,21 +7513,31 @@ static FORCE_INLINE void drawObjAffine(const int window, const int behind,
 	const uint32_t height = obj->height;
 	const int dx = obj->dx;
 	const int dy = obj->dy;
-	const int end = obj->end;
 	int x = obj->start;
+	int end = obj->end;
 	int at_x = obj->x + (x - obj->left) * dx;
 	int at_y = obj->y + (x - obj->left) * dy;
+	int last_x = at_x + (end - 1 - x) * dx;
+	int last_y = at_y + (end - 1 - x) * dy;
+
+	for(; x < end && !WITHIN_OBJ(at_x, at_y); x++)
+	{
+		at_x += dx;
+		at_y += dy;
+	}
+	for(; x < end && !WITHIN_OBJ(last_x, last_y); end--)
+	{
+		last_x -= dx;
+		last_y -= dy;
+	}
 
 	for(; x < end; x++, at_x += dx, at_y += dy)
 	{
-		const uint32_t px = (uint32_t)(at_x >> 8);
-		const uint32_t py = (uint32_t)(at_y >> 8);
-		uint32_t tile;
+		const uint32_t px = (uint32_t)at_x >> 8;
+		const uint32_t py = (uint32_t)at_y >> 8;
+		const uint32_t tile = obj->tile + (py >> 3) * obj->pitch;
 		uint32_t color;
 
-		if(px >= width || py >= height)
-			continue;
-		tile = obj->tile + (py >> 3) * obj->pitch;
 		if(bpp8)
 			color = *OBJ_VRAM(tile + (px >> 3) * 64 + (py & 7) * 8 + (px & 7));
 		else
