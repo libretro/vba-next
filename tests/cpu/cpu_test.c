@@ -124,6 +124,98 @@ static int arm_ticks(uint32_t opcode)
    return cpuTotalTicks;
 }
 
+/* Runs a loop until an event at some time, with and without skipping its rounds.
+ * Both have to end in the same state at the same time. Returns 1 if rounds were
+ * skipped, 0 if not, and -1 if there is a difference. */
+static int skips(const uint32_t *code, int words, bool arm, int ticks)
+{
+   uint32_t reg[2][16];
+   int time[2], flags[2], prefetch[2];
+   int skipped = 0;
+   int i, skip;
+
+   for (skip = 0; skip < 2; skip++)
+   {
+      for (i = 0; i < words; i++)
+         WRITE32LE(&internalRAM[i * 4], code[i]);
+      for (i = 0; i < 15; i++)
+         bus.reg[i].I = 0;
+      bus.reg[0].I = 0x04000000;
+      bus.reg[1].I = 0x02000000;
+      WRITE32LE(workRAM, 0);
+      WRITE32LE(&workRAM[4], 0);
+      SET_NZ(1);
+      C_FLAG = V_FLAG = false;
+      start(CODE, arm);
+      idleLoops = skip != 0;
+      idleMisses = idlePause = 0;
+      cpuTotalTicks = 0;
+      cpuNextEvent = ticks;
+      while (cpuTotalTicks < ticks)
+      {
+         const int before = cpuTotalTicks;
+         if (skip && idleSkip())
+            break;
+         skipped |= cpuTotalTicks - before > 500;
+         if (armState)
+            armExecute();
+         else
+            thumbExecute();
+      }
+      for (i = 0; i < 16; i++)
+         reg[skip][i] = bus.reg[i].I;
+      time[skip] = cpuTotalTicks;
+      flags[skip] = (N_FLAG ? 8 : 0) | (Z_FLAG ? 4 : 0) | (C_FLAG ? 2 : 0) | V_FLAG;
+      prefetch[skip] = bus.busPrefetchCount;
+   }
+   idleLoops = true;
+   if (memcmp(reg[0], reg[1], sizeof(reg[0])) || time[0] != time[1] ||
+         flags[0] != flags[1] || prefetch[0] != prefetch[1])
+      return -1;
+   return skipped;
+}
+
+static void test_waiting(void)
+{
+   /* 1: ldr r2, [r1];  cmp r2, #0;  beq 1b */
+   static const uint32_t flag_thumb[] = { 0x2A00680A, 0x0000D0FC };
+   static const uint32_t flag_arm[] = { 0xE5912000, 0xE3520000, 0x0AFFFFFC };
+   /* 1: ldrh r2, [r0, #6];  cmp r2, #160;  bne 1b */
+   static const uint32_t vcount[] = { 0xE1D020B6, 0xE35200A0, 0x1AFFFFFC };
+   /* 1: mov r4, r3;  mov r3, r2;  ldrh r2, [r0, #4];  tst r4, #1;  beq 1b */
+   static const uint32_t delayed[] = {
+      0xE1A04003, 0xE1A03002, 0xE1D020B4, 0xE3140001, 0x0AFFFFFA };
+   /* 1: add r3, r3, #1;  ldr r2, [r1];  cmp r2, #0;  beq 1b */
+   static const uint32_t counts[] = {
+      0xE2833001, 0xE5912000, 0xE3520000, 0x0AFFFFFB };
+   /* The timer goes on every 1024 cycles.
+    * 1: add r3, r0, #0x100;  ldrh r2, [r3];  cmp r2, #0;  bne 1b */
+   static const uint32_t timer[] = {
+      0xE2803C01, 0xE1D320B0, 0xE3520000, 0x1AFFFFFB };
+   /* 1: str r5, [r1, #4];  ldr r2, [r1];  cmp r2, #0;  beq 1b */
+   static const uint32_t stores[] = {
+      0xE5815004, 0xE5912000, 0xE3520000, 0x0AFFFFFB };
+   int i, ok;
+
+   WRITE16LE(&ioMem[4], 4);
+   for (i = 0, ok = 1; i < 40; i++)
+      ok = ok && skips(flag_thumb, 2, false, 1000 + i) == 1 &&
+         skips(flag_arm, 3, true, 1000 + i) == 1 &&
+         skips(vcount, 3, true, 1000 + i) == 1 &&
+         skips(delayed, 5, true, 1000 + i) == 1;
+   result("loops that wait are skipped until the next event", ok);
+
+   timer0On = true;
+   timer0Ticks = 0x10000 << 10;
+   timer0ClockReload = 10;
+   for (i = 0, ok = 1; i < 40; i++)
+      ok = ok && skips(counts, 4, true, 3000 + i) == 0 &&
+         skips(timer, 4, true, 3000 + i) == 0 &&
+         skips(stores, 4, true, 3000 + i) == 0;
+   timer0On = false;
+   result("loops with a count, a timer or a store are not", ok);
+}
+
 int main(void)
 {
    /* ldr r1,[pc,#12] / bx r1 / nop / nop / nop / address */
@@ -239,6 +331,8 @@ int main(void)
    WRITE32LE(&internalRAM[0x100], 0x44332211);
    thumb_ticks(CODE, 0x9800, 0x03000101);
    result("unaligned load from SP", bus.reg[0].I == 0x11443322);
+
+   test_waiting();
 
    CPUCleanUp();
    if (failed)

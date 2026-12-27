@@ -505,6 +505,13 @@ static uint8_t biosProtected[4];
 static uint8_t cpuBitsSet[256];
 
 static void CPUSwitchMode(int mode, bool saveState, bool breakLoop);
+/* Whether to look for a loop that waits: after events, and after interrupts, which is
+ * when the program is back in it. */
+static bool idleCheck = true;
+/* In a program that waits now and then, also at this time */
+#define IDLE_NEVER 0x7FFFFFFF
+static int idleNext = IDLE_NEVER;
+
 /* N and Z are not worked out for each result, as few of them are looked at: these
  * are the result. It is the same one in both, but not for what sets the flags in
  * some other way. */
@@ -5012,7 +5019,7 @@ static void cpuMasterCode(void)
  * that is only the fetch of the next one. */
 static FORCE_INLINE void armLoop(const int cheats)
 {
-	cpuLoopEnd = cpuNextEvent;
+	cpuLoopEnd = (idleNext < cpuNextEvent) ? idleNext : cpuNextEvent;
 
 	do
 	{
@@ -6458,7 +6465,7 @@ static insnfunc_t thumbInsnTable[1024] =
 
 static FORCE_INLINE void thumbLoop(const int cheats)
 {
-	cpuLoopEnd = cpuNextEvent;
+	cpuLoopEnd = (idleNext < cpuNextEvent) ? idleNext : cpuNextEvent;
 
 	do
 	{
@@ -9556,6 +9563,11 @@ a ^= b;
 
 static void CPUSwitchMode(int mode, bool saveState, bool breakLoop)
 {
+	if (armMode == 0x12 && mode != 0x12)
+	{
+		idleCheck = true;
+		CPU_SWITCH_LOOP();
+	}
 	uint32_t CPSR;
 	uint32_t SPSR;
 	CPU_UPDATE_CPSR();
@@ -10826,6 +10838,273 @@ void UpdateJoypad(void)
    }
 }
 
+/* Loops that wait for something to change, like a flag of an interrupt handler or
+ * VCOUNT. Between two events nothing changes what they read. So if a round of one
+ * leaves all registers as they were, the others until the next event do the same,
+ * and only their time matters.
+ *
+ * This is looked for after events, when a program that waits is in its loop. */
+#define IDLE_MAX_STEPS 24    /* Instructions of a round */
+
+static bool idleLoops = true;    /* (Only the tests change this) */
+
+static int idlePause = 0;        /* Checks to leave out */
+static int idleMisses = 0;       /* Checks since a loop that waits */
+
+typedef struct
+{
+	uint32_t reg[15];
+	uint32_t flags;
+	uint32_t prefetch;
+	uint32_t prefetching;
+} idle_state;
+
+enum { IDLE_NO, IDLE_YES, IDLE_LOAD };
+
+/* Whether an instruction only changes registers and flags. For a load, this gives
+ * the address, with the registers as they are. */
+static int idleThumb(uint32_t opcode, uint32_t pc, uint32_t *address)
+{
+	const uint32_t base = bus.reg[(opcode >> 3) & 7].I;
+	const uint32_t imm = (opcode >> 6) & 31;
+
+	switch (opcode >> 11)
+	{
+		case 0x08:                          /* ALU operations, high registers */
+			if ((opcode & 0x700) == 0x700)   /* BX */
+				return IDLE_NO;
+			if ((opcode & 0x487) == 0x487 && (opcode & 0x300) != 0x100)
+				return IDLE_NO;               /* To PC */
+			return IDLE_YES;
+		case 0x09:
+			*address = ((pc + 4) & ~3U) + (opcode & 0xFF) * 4;
+			return IDLE_LOAD;
+		case 0x0A:
+		case 0x0B:
+			*address = base + bus.reg[imm & 7].I;
+			return ((opcode >> 9) & 7) < 3 ? IDLE_NO : IDLE_LOAD;
+		case 0x0D:
+			*address = base + imm * 4;
+			return IDLE_LOAD;
+		case 0x0F:
+			*address = base + imm;
+			return IDLE_LOAD;
+		case 0x11:
+			*address = base + imm * 2;
+			return IDLE_LOAD;
+		case 0x13:
+			*address = bus.reg[13].I + (opcode & 0xFF) * 4;
+			return IDLE_LOAD;
+		case 0x1A:
+		case 0x1B:                          /* Conditional branches */
+			return ((opcode >> 8) & 15) < 14 ? IDLE_YES : IDLE_NO;
+		case 0x14:
+		case 0x15:                          /* ADD to PC or SP */
+		case 0x1C:                          /* B */
+			return IDLE_YES;
+		default:                            /* Shifts, ADD, SUB, MOV and CMP */
+			return (opcode >> 11) < 8 ? IDLE_YES : IDLE_NO;
+	}
+}
+
+static int idleArm(uint32_t opcode, uint32_t pc, uint32_t *address)
+{
+	const uint32_t rn = (opcode >> 16) & 15;
+	const uint32_t rm = opcode & 15;
+	const bool to_pc = ((opcode >> 12) & 15) == 15;
+	uint32_t offset;
+
+	*address = (rn == 15) ? pc + 8 : bus.reg[rn].I;
+	switch ((opcode >> 25) & 7)
+	{
+		case 0:
+			if ((opcode & 0x90) == 0x90)
+			{
+				/* LDRH, LDRSB and LDRSH without writeback */
+				if ((opcode & 0x01300000) != 0x01100000 || !(opcode & 0x60) || to_pc)
+					return IDLE_NO;
+				if (opcode & 0x00400000)
+					offset = ((opcode >> 4) & 0xF0) | rm;
+				else if (rm != 15)
+					offset = bus.reg[rm].I;
+				else
+					return IDLE_NO;
+				*address += (opcode & 0x00800000) ? offset : 0 - offset;
+				return IDLE_LOAD;
+			}
+			/* fallthrough */
+		case 1:
+			/* Data processing, but not MRS, MSR and BX */
+			return ((opcode & 0x01900000) == 0x01000000 || to_pc) ? IDLE_NO : IDLE_YES;
+		case 3:
+			if ((opcode & 0xFF0) || rm == 15)     /* Shifts */
+				return IDLE_NO;
+			/* fallthrough */
+		case 2:
+			/* LDR and LDRB without writeback */
+			if ((opcode & 0x01300000) != 0x01100000 || to_pc)
+				return IDLE_NO;
+			offset = (opcode & 0x02000000) ? bus.reg[rm].I : opcode & 0xFFF;
+			*address += (opcode & 0x00800000) ? offset : 0 - offset;
+			return IDLE_LOAD;
+		case 5:
+			return (opcode & 0x01000000) ? IDLE_NO : IDLE_YES;    /* B, not BL */
+		default:
+			return IDLE_NO;
+	}
+}
+
+/* Whether what is at an address only changes at events, or if the program writes
+ * to it. Timers do not, and the devices of cartridges may not. */
+static bool idleAddress(uint32_t address)
+{
+	switch (address >> 24)
+	{
+		case 0x02: case 0x03: case 0x05: case 0x06: case 0x07:
+		case 0x09: case 0x0A: case 0x0B: case 0x0C:
+			return true;
+		case 0x04:
+			address &= 0xFFFFFC;
+			return address <= 0x04 ||                    /* DISPSTAT, VCOUNT */
+				address == 0x130 ||                       /* KEYINPUT */
+				address == 0x200 || address == 0x208;     /* IE, IF, IME */
+		case 0x08:
+			return (address & 0xFFFFFF) >= 0x100;        /* Not the RTC and such */
+		default:
+			return false;
+	}
+}
+
+/* The target of a branch, or 0 if this is something else */
+static uint32_t idleBranch(uint32_t opcode, uint32_t pc)
+{
+	if (armState)
+		return ((opcode >> 25) & 7) != 5 ? 0 :
+			pc + 8 + (uint32_t)((int32_t)(opcode << 8) >> 6);
+	if ((opcode >> 12) == 0x0D)
+		return pc + 4 + (uint32_t)((int8_t)opcode * 2);
+	if ((opcode >> 11) == 0x1C)
+		return pc + 4 + (uint32_t)((int32_t)(opcode << 21) >> 20);
+	return 0;
+}
+
+static int idleInstruction(uint32_t opcode, uint32_t pc, uint32_t *address)
+{
+	return armState ? idleArm(opcode, pc, address) :
+		idleThumb(opcode, pc, address);
+}
+
+/* Looks for a branch back to the PC or to a bit before it, with nothing up to there
+ * that a loop that waits does not have. */
+static bool idleCandidate(uint32_t pc)
+{
+	const uint32_t size = armState ? 4 : 2;
+	uint32_t at = pc;
+	uint32_t address;
+	int i;
+
+	if (!idleAddress(pc) || (pc >> 24) == 0x04)
+		return false;
+	for (i = 0; i < IDLE_MAX_STEPS; i++, at += size)
+	{
+		const uint32_t opcode = armState ? CODE_READ32(at) : CODE_READ16(at);
+		const uint32_t target = idleBranch(opcode, at);
+
+		if (!idleInstruction(opcode, at, &address))
+			return false;
+		if (target && target <= pc)
+			return pc - target < IDLE_MAX_STEPS * size;
+		if (target && (armState ? (opcode >> 28) == 0x0E : (opcode >> 11) == 0x1C))
+			return false;
+	}
+	return false;
+}
+
+static void idleSave(idle_state *state)
+{
+	int i;
+	for (i = 0; i < 15; i++)
+		state->reg[i] = bus.reg[i].I;
+	state->flags = (N_FLAG ? 8 : 0) | (Z_FLAG ? 4 : 0) | (C_FLAG ? 2 : 0) |
+		(V_FLAG ? 1 : 0);
+	state->prefetch = bus.busPrefetchCount;
+	state->prefetching = bus.busPrefetch;
+}
+
+/* Skips the rounds of a loop that waits, if the program is in one. This runs some of
+ * them, one instruction at a time, to see that they do not change anything. Returns
+ * whether it is time for the next event. */
+static NO_INLINE bool idleSkip(void)
+{
+	const int end = cpuNextEvent;
+	const uint32_t start = bus.armNextPC;
+	idle_state before, after;
+	int round, steps, ticks;
+
+	idleNext = IDLE_NEVER;
+#if USE_CHEATS
+	if (mastercode)
+		return false;
+#endif
+
+	/* The BIOS stops the CPU to wait, and interrupts start in it. */
+	if (!idleLoops || (start >> 24) == 0 || idlePause-- > 0)
+		return false;
+
+	/* It may get to such a loop before the next event, so look again in a while. But
+	 * a program that did not wait for some time mostly goes on like that: look less
+	 * often then. Finding that a loop changes its registers takes longer. */
+	idlePause = 0;
+	if (++idleMisses > 16)
+		idlePause = 7;
+	else
+		idleNext = cpuTotalTicks + 256;
+	if (!idleCandidate(start))
+		return false;
+	if (idleMisses > 16)
+		idlePause = 15;
+
+	/* What the last event changed can take a few rounds to get to all registers. */
+	idleSave(&before);
+	for (round = (idleMisses > 16) ? 2 : 0; round < 3; round++)
+	{
+		ticks = cpuTotalTicks;
+		steps = 0;
+		do
+		{
+			uint32_t address;
+			const int kind = idleInstruction(cpuPrefetch0, bus.armNextPC, &address);
+
+			if (kind == IDLE_NO || (kind == IDLE_LOAD && !idleAddress(address)) ||
+					steps++ == IDLE_MAX_STEPS)
+				return false;
+			cpuNextEvent = 0;             /* Only one instruction */
+			if (armState)
+				armExecute();
+			else
+				thumbExecute();
+			cpuNextEvent = end;
+			if (cpuTotalTicks >= end)
+			{
+				idlePause = 0;
+				return true;
+			}
+		} while (bus.armNextPC != start);
+
+		idleSave(&after);
+		if (memcmp(&before, &after, sizeof(before)) == 0)
+		{
+			ticks = cpuTotalTicks - ticks;
+			cpuTotalTicks += (end - 1 - cpuTotalTicks) / ticks * ticks;
+			idlePause = idleMisses = 0;
+			idleNext = IDLE_NEVER;
+			return false;
+		}
+		before = after;
+	}
+	return false;
+}
+
 void CPULoop (void)
 {
 	int clockTicks;
@@ -10847,10 +11126,13 @@ void CPULoop (void)
 	{
 		if(!holdState)
 		{
-			if(armState)
+			if((idleCheck || cpuTotalTicks >= idleNext) && idleSkip())
+				;                      /* It is time for the next one */
+			else if(armState)
 				armExecute();
 			else
 				thumbExecute();
+			idleCheck = false;
 			clockTicks = 0;
 		}
 		else
@@ -10864,6 +11146,7 @@ void CPULoop (void)
 
 			clockTicks = cpuNextEvent;
 			cpuTotalTicks = 0;
+			idleCheck = true;
 
 updateLoop:
 
