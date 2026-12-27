@@ -7335,11 +7335,72 @@ static void mosaicObjects(obj_line *line, uint32_t step)
 		line->blocks[x] = blocks;
 }
 
+/* Which objects are in each line, by where they are vertically: most are not in
+ * most lines. This is made once for all lines, until OAM changes. */
+typedef struct
+{
+	uint32_t oam[0x100];     /* OAM as it was in the last line */
+	uint32_t lines[160][4];  /* A bit for each object */
+	bool valid;              /* Whether lines goes with it */
+} obj_index;
+
+#if THREADED_RENDERER
+static obj_index obj_indices[THREADED_RENDERER_COUNT];
+#define OBJ_INDEX obj_indices[renderer_idx]
+#else
+static obj_index obj_indices[1];
+#define OBJ_INDEX obj_indices[0]
+#endif
+
+/* Returns the objects that can be in the line. If OAM changes in each line, this
+ * would be more work than to look at all objects: then it is all of them. */
+static const uint32_t *findObjects(obj_index *index, const uint16_t *entry,
+	uint32_t vcount)
+{
+	static const uint32_t all[4] =
+		{ 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+	int i;
+
+	if(memcmp(index->oam, entry, sizeof(index->oam)) != 0)
+	{
+		memcpy(index->oam, entry, sizeof(index->oam));
+		index->valid = false;
+		return all;
+	}
+	if(!index->valid)
+	{
+		memset(index->lines, 0, sizeof(index->lines));
+		for(i = 0; i < 128; i++, entry += 4)
+		{
+			const uint32_t a0 = entry[0];
+			int line = a0 & 0xFF;
+			int end;
+
+			if((a0 & 0x0300) == 0x0200)
+				continue;
+			end = line + (obj_sizes[a0 >> 14][entry[1] >> 14][1] <<
+				((a0 >> 9) & 1));
+			if(end > 256)
+			{
+				line = 0;
+				end -= 256;
+			}
+			if(end > 160)
+				end = 160;
+			for(; line < end; line++)
+				index->lines[line][i >> 5] |= 1U << (i & 31);
+		}
+		index->valid = true;
+	}
+	return index->lines[vcount];
+}
+
 /* Draws the objects of a line, and the object window if it is enabled. budget is
  * the time left to draw objects in the line: only the window is limited by it. */
 static void gfxDrawSprites(int renderer_idx, obj_line *line)
 {
-	const uint16_t *oam_entry;
+	const uint32_t *objects;
+	uint32_t found;
 	uint32_t control;
 	uint32_t vcount;
 	uint32_t lowest = 0;     /* 1 + the lowest priority so far */
@@ -7350,6 +7411,7 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	uint32_t mosaicX;
 	uint32_t mosaicY;
 	int i;
+	int next = 0;            /* The object after the last one */
 	obj_pos obj;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
@@ -7371,13 +7433,15 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	obj.pixels = line->pixels;
 	obj.window = line->window;
 
-	oam_entry = OAM_U16;
-	for(i = 0; i < 128; i++, oam_entry += 4)
+	objects = findObjects(&OBJ_INDEX, OAM_U16, vcount);
+	found = objects[0];
+	for(i = 0;; found &= found - 1)
 	{
-		const uint32_t a0 = oam_entry[0];
-		const uint32_t mode = (a0 >> 10) & 3;
-		const uint32_t top = a0 & 0xFF;
-		const uint32_t twice = (a0 >> 9) & 1;
+		const uint16_t *oam_entry;
+		uint32_t a0;
+		uint32_t mode;
+		uint32_t top;
+		uint32_t twice;
 		const uint8_t *size;
 		uint32_t a1, a2;
 		uint32_t row;
@@ -7387,6 +7451,23 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		bool affine;
 		bool behind;
 		int cost;
+
+		while(!found && (i & ~31) < 96)
+		{
+			i = (i & ~31) + 32;
+			found = objects[i >> 5];
+		}
+		if(!found)
+			break;
+		i = (i & ~31) + CTZ_U32(found);
+		budget -= 2 * (i - next);
+		next = i + 1;
+
+		oam_entry = OAM_U16 + i * 4;
+		a0 = oam_entry[0];
+		mode = (a0 >> 10) & 3;
+		top = a0 & 0xFF;
+		twice = (a0 >> 9) & 1;
 
 		/* twice without rotation disables the object */
 		if((a0 & 0x0300) == 0x0200)

@@ -536,16 +536,30 @@ static void draw_line(u32 y)
 #endif
 }
 
+/* Moves an object to another line, as programs do while the screen is drawn */
+static void move_object(void)
+{
+   u32 i = rnd(128) * 4;
+   u16 *attr = (u16*)oam + i;
+   if ((attrs[i] & 0x300) == 0x200)
+      return;
+   attrs[i] = (u16)((attrs[i] & 0xFF00) | rnd(256));
+   WRITE16LE(attr, attrs[i]);
+}
+
 static int check_scene(const char *what, u32 scene)
 {
    static u16 line[240];
    u32 x, y;
    load_scene();
    for (y = 0; y < 160; y++)
-      draw_line(y);
-   /* A few of the lines, as the model takes its time */
-   for (y = scene % 13; y < 160; y += 13)
    {
+      if (y % 6 == 5 && (scene & 1))
+         move_object();
+      draw_line(y);
+      /* A few of the lines, as the model takes its time */
+      if (y % 13 != scene % 13)
+         continue;
       model_line(y, line);
       for (x = 0; x < 240; x++)
       {
