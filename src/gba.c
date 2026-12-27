@@ -8578,39 +8578,72 @@ static bool inWindowY(uint32_t vcount, uint32_t v)
 	return (uint8_t)(vcount - v0) < (uint8_t)(v1 - v0) || (v0 == v1 && v0 >= 0xe8);
 }
 
-/* Works out what windows enable in each pixel. The first one that has it
- * counts: window 0, window 1, the object window, and the outside. */
-static void gfxDrawWindows(int renderer_idx, const uint8_t *obj_window,
-	uint8_t *mask)
+/* The windows of a line. The last one that has a pixel counts. */
+typedef struct
 {
-	int x;
+	int count;
+	const uint8_t *in[3];    /* For each one: whether it has each pixel, */
+	uint8_t inside[3];       /* and what it enables there */
+	uint8_t outside;         /* What is enabled everywhere else */
+	uint8_t any;             /* What is enabled in some place, */
+	uint8_t all;             /* and what is in all of them */
+} line_windows;
+
+static void addWindow(line_windows *win, const uint8_t *in, uint32_t inside)
+{
+	if(!memchr(in, 1, 240))
+		return;
+	if(!memchr(in, 0, 240))
+	{
+		/* It is all of the line, so there is nothing outside of it. */
+		win->count = 0;
+		win->outside = (uint8_t)inside;
+		return;
+	}
+	win->in[win->count] = in;
+	win->inside[win->count++] = (uint8_t)inside;
+}
+
+/* Finds the windows that are in a part of the line. Often there are none: programs
+ * have them for some lines, or as wide as the screen. */
+static void findWindows(int renderer_idx, line_windows *win,
+	const uint8_t *obj_window)
+{
+	int i;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
-	memset(mask, RENDERER_R_WIN_Outside_Mask, 240);
-
+	win->count = 0;
+	win->outside = RENDERER_R_WIN_Outside_Mask;
 	if((RENDERER_GRAPHICS_LAYERS & 0x9000) == 0x9000)
-	{
-		const uint8_t inside = RENDERER_R_WIN_OBJ_Mask;
-		for(x = 0; x < 240; x++)
-			if(obj_window[x])
-				mask[x] = inside;
-	}
-
+		addWindow(win, obj_window, RENDERER_R_WIN_OBJ_Mask);
 	if(RENDERER_R_DISPCNT_Window_1_Display &&
 		inWindowY(RENDERER_R_VCOUNT, RENDERER_IO_REGISTERS[REG_WIN1V]))
-	{
-		const uint8_t inside = RENDERER_R_WIN_Window1_Mask;
-		for(x = 0; x < 240; x++)
-			if(RENDERER_GFX_IN_WIN[1][x])
-				mask[x] = inside;
-	}
-
+		addWindow(win, (const uint8_t *)RENDERER_GFX_IN_WIN[1],
+			RENDERER_R_WIN_Window1_Mask);
 	if(RENDERER_R_DISPCNT_Window_0_Display &&
 		inWindowY(RENDERER_R_VCOUNT, RENDERER_IO_REGISTERS[REG_WIN0V]))
+		addWindow(win, (const uint8_t *)RENDERER_GFX_IN_WIN[0],
+			RENDERER_R_WIN_Window0_Mask);
+	win->any = win->all = win->outside;
+	for(i = 0; i < win->count; i++)
 	{
-		const uint8_t inside = RENDERER_R_WIN_Window0_Mask;
+		win->any |= win->inside[i];
+		win->all &= win->inside[i];
+	}
+}
+
+/* Works out what windows enable in each pixel. */
+static void gfxDrawWindows(const line_windows *win, uint8_t *mask)
+{
+	int i, x;
+
+	memset(mask, win->outside, 240);
+	for(i = 0; i < win->count; i++)
+	{
+		const uint8_t *in = win->in[i];
+		const uint8_t inside = win->inside[i];
 		for(x = 0; x < 240; x++)
-			if(RENDERER_GFX_IN_WIN[0][x])
+			if(in[x])
 				mask[x] = inside;
 	}
 }
@@ -8678,12 +8711,67 @@ static bool canBlendEarly(uint32_t blending, uint32_t below, uint32_t layers,
 	return true;
 }
 
+/* The pixels of a window, as mix_line has those that are covered */
+static void windowBits(const uint8_t *in, uint32_t *bits)
+{
+	int i, x;
+	for(i = 1; i <= 30; i++)
+	{
+		uint32_t word = 0;
+		for(x = 0; x < 8; x++)
+			word |= (uint32_t)in[x] << (x * 4);
+		bits[i] = word * 0xF;
+		in += 8;
+	}
+}
+
+/* What a layer needs to be painted from front to back with windows: the pixels that
+ * they hide count as covered, only for this layer. */
+typedef struct
+{
+	const line_windows *win;
+	uint32_t in[3][32];      /* The pixels of each window */
+	uint32_t covered[32];    /* What was covered before */
+	uint32_t hidden[32];
+} front_windows;
+
+static NO_INLINE void hideLayer(front_windows *front, uint32_t *covered,
+	uint32_t bit)
+{
+	const line_windows *win = front->win;
+	const uint32_t outside = (win->outside & bit) ? 0 : 0xFFFFFFFF;
+	uint32_t inside[3];
+	int i, x;
+
+	for(i = 0; i < win->count; i++)
+		inside[i] = (win->inside[i] & bit) ? 0 : 0xFFFFFFFF;
+	for(x = 1; x <= 30; x++)
+	{
+		uint32_t hidden = outside;
+		for(i = 0; i < win->count; i++)
+			hidden ^= (hidden ^ inside[i]) & front->in[i][x];
+		front->hidden[x] = hidden;
+		front->covered[x] = covered[x];
+		covered[x] |= hidden;
+	}
+}
+
+static NO_INLINE void showLayer(const front_windows *front, uint32_t *covered)
+{
+	int x;
+	for(x = 1; x <= 30; x++)
+		covered[x] = front->covered[x] | (covered[x] & ~front->hidden[x]);
+}
+
 /* Paints a line without effects from front to back. With more than one background a
  * part of them is covered, and this skips what is. It is only worth it for text
  * backgrounds. */
 static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mix,
-	const obj_line *obj)
+	const obj_line *obj, const line_windows *win)
 {
+	/* The layers that windows hide a part of */
+	const uint32_t hidden = win->count ? ~(uint32_t)win->all : 0;
+	front_windows front;
 	uint32_t backdrop;
 	int priority, layer, x;
 	INIT_RENDERER_CONTEXT(renderer_idx);
@@ -8693,19 +8781,35 @@ static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mi
 		mix->line[x] = (uint16_t)backdrop;
 	memset(mix->covered, 0, sizeof(mix->covered));
 	mix->covered[0] = mix->covered[31] = 0xFFFFFFFF;
+	if(hidden & (layers | LayerMask_OBJ))
+	{
+		front.win = win;
+		for(x = 0; x < win->count; x++)
+			windowBits(win->in[x], front.in[x]);
+	}
 
 	for(priority = 0; priority < 4; priority++)
 	{
 		if(obj->blocks[priority])
+		{
+			if(hidden & LayerMask_OBJ)
+				hideLayer(&front, mix->covered, LayerMask_OBJ);
 			mixObjects(MIX_FRONT, 0, mix, obj, priority, 0, 0);
+			if(hidden & LayerMask_OBJ)
+				showLayer(&front, mix->covered);
+		}
 		for(layer = Layer_BG0; layer <= Layer_BG3; layer++)
 		{
 			if(!(layers & (1 << layer)) ||
 				(RENDERER_IO_REGISTERS[REG_BG0CNT + layer] & 3) != (uint32_t)priority)
 				continue;
 			layers &= ~(1 << layer);
+			if(hidden & (1 << layer))
+				hideLayer(&front, mix->covered, 1 << layer);
 			gfxDrawTextScreen(layer, renderer_idx, mix, MIX_FRONT, false,
 				!layers && !(obj->blocks[1] | obj->blocks[2] | obj->blocks[3]));
+			if(hidden & (1 << layer))
+				showLayer(&front, mix->covered);
 		}
 	}
 }
@@ -8724,7 +8828,8 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	/* The backgrounds of each mode, and those that are not text ones */
 	static const uint8_t mode_layers[8] = { 0xF, 0x7, 0xC, 0x4, 0x4, 0x4, 0, 0 };
 	static const uint8_t mode_affine[8] = { 0x0, 0x4, 0xC, 0x4, 0x4, 0x4, 0, 0 };
-	const bool windows = (type == 2);
+	bool windows = false;    /* Whether there are some in a part of the line */
+	line_windows win;
 	uint32_t layers;
 	uint32_t affine;
 	uint32_t effect;
@@ -8737,6 +8842,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t fading = 0;     /* The layers that change their brightness */
 	bool early = false;      /* Whether they blend when they are painted */
 	bool semi;
+	bool front;              /* Whether it is painted from front to back */
 	bool mixed = false;
 	bool fade = false;       /* Whether the brightness of all of it changes */
 	int priority, layer, x;
@@ -8763,6 +8869,29 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		effect = SpecialEffect_None;
 	gfxDrawSprites(renderer_idx, &obj);
 	semi = obj.semi;
+	win.count = 0;
+	if(type == 2)
+	{
+		findWindows(renderer_idx, &win, obj.window);
+		windows = win.count != 0;
+#if THREADED_RENDERER
+		affine &= win.any;
+		layers &= win.any;
+#else
+		/* An affine background goes to its next line when it is painted, so that
+		 * has to be done even if windows hide all of it. */
+		if(affine & ~win.any)
+			windows = true;
+		layers &= win.any | affine;
+#endif
+		if(!(win.any & LayerMask_OBJ))
+		{
+			memset(obj.blocks, 0, sizeof(obj.blocks));
+			semi = false;
+		}
+		if(!(win.any & LayerMask_SFX))
+			effect = SpecialEffect_None;
+	}
 	memset(bits, 0, sizeof(bits));
 	if(effect != SpecialEffect_None || semi)
 	{
@@ -8815,13 +8944,13 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 		}
 	}
 
-	if(windows)
-		gfxDrawWindows(renderer_idx, obj.window, mix.mask);
-
 	mix.line = lineMix;
-	if(!affine && (layers & (layers - 1)) != 0 && !mixed && !fading && !windows)
+	front = !affine && (layers & (layers - 1)) != 0 && !mixed && !fading;
+	if(windows && (!front || fade))
+		gfxDrawWindows(&win, mix.mask);
+	if(front)
 	{
-		paintFront(renderer_idx, layers, &mix, &obj);
+		paintFront(renderer_idx, layers, &mix, &obj, &win);
 		goto painted;
 	}
 	backdrop = PAL_U16[0] | bits[5];
