@@ -2416,6 +2416,29 @@ void soundReadGameMem(const uint8_t **in_data, int version)
 	gb_apu_save_load2( &state.apu, true );
 
 	utilReadDataMem( in_data, gba_state );
+	soundTicks = utilRange( soundTicks, 1, SOUND_CLOCK_TICKS );
+	for ( data = 0; data < 2; data++ )
+	{
+		pcm[data].readIndex  &= 31;
+		pcm[data].writeIndex &= 31;
+		pcm[data].count = utilRange( pcm[data].count, 0, 32 );
+		pcm[data].dac   = (int8_t)pcm[data].dac;
+	}
+	state.apu.frame_time  = utilRange( state.apu.frame_time, 0, CLOCK_RATE );
+	state.apu.frame_phase &= 7;
+	state.apu.sweep_freq  &= 0x7FF;
+	state.apu.sweep_delay = utilRange( state.apu.sweep_delay, 0, 8 );
+	for ( data = 0; data < OSC_COUNT; data++ )
+	{
+		state.apu.delay[data] = utilRange( state.apu.delay[data], 0, 0x40000000 );
+		state.apu.length_ctr[data] = utilRange( state.apu.length_ctr[data], 0, 256 );
+		state.apu.phase[data] &= 0xFFFF;
+	}
+	for ( data = 0; data < 3; data++ )
+	{
+		state.apu.env_delay[data]  = utilRange( state.apu.env_delay[data], 0, 8 );
+		state.apu.env_volume[data] &= 15;
+	}
 
 	gb_apu_load_state( &state.apu );
 	/*Begin of Write SGCNT0_H */
@@ -2427,11 +2450,18 @@ void soundReadGameMem(const uint8_t **in_data, int version)
 	/*End of SGCNT0_H */
 }
 
+unsigned soundStateSize(void)
+{
+	return utilDataSize(gba_state);
+}
+
 /* The samples of a call of process_sound_tick_fn (536 at 32 kHz), and those after
  * them that a change of the amplitude reaches */
 #define MIXER_SAMPLES 560
 #define MIXER_VALUES  17
 #define MIXER_MAGIC   0x3158494D
+/* More than changes of the amplitude ever add up to */
+#define MIXER_MOST    0x60000000
 
 unsigned soundMixerSize(void)
 {
@@ -2473,11 +2503,12 @@ void soundReadMixer(const uint8_t *data, size_t size)
 	if ( size < soundMixerSize() )
 		return;
 	utilReadMem( values, &data, sizeof(values) );
-	/* Between frames there is less than a whole sample left. */
+	/* Between frames there is less than a whole sample left, the same for all. */
 	if ( values[0] != MIXER_MAGIC || values[1] != soundSampleRate )
 		return;
 	for ( i = 0; i < BUFS_SIZE; i++ )
-		if ( (uint32_t)values[2 + i * 2] >> BLIP_BUFFER_ACCURACY )
+		if ( (uint32_t)values[2 + i * 2] >> BLIP_BUFFER_ACCURACY ||
+			values[2 + i * 2] != values[2] )
 			return;
 	if ( values[MIXER_VALUES - 1] < 0 ||
 		values[MIXER_VALUES - 1] > SOUND_CLOCK_TICKS )
@@ -2486,17 +2517,22 @@ void soundReadMixer(const uint8_t *data, size_t size)
 	for ( i = 0; i < BUFS_SIZE; i++ )
 	{
 		bufs_buffer[i].offset_       = (uint32_t)values[n++];
-		bufs_buffer[i].reader_accum_ = values[n++];
+		bufs_buffer[i].reader_accum_ = utilRange( values[n++], -MIXER_MOST,
+			MIXER_MOST );
 	}
 	for ( i = 0; i < OSC_COUNT; i++ )
-		gb_apu.oscs[i]->last_amp = values[n++];
+		gb_apu.oscs[i]->last_amp = utilRange( values[n++], -64, 64 );
 	for ( i = 0; i < 2; i++ )
 	{
-		pcm[i].pcm.last_amp  = values[n++];
-		pcm[i].pcm.last_time = values[n++];
+		pcm[i].pcm.last_amp  = (int8_t)values[n++];
+		pcm[i].pcm.last_time = utilRange( values[n++], -2048, SOUND_CLOCK_TICKS );
 	}
 	gb_apu.last_time = values[n++];
 	for ( i = 0; i < BUFS_SIZE; i++ )
-		utilReadMem( bufs_buffer[i].buffer_, &data,
-			MIXER_SAMPLES * sizeof(int32_t) );
+	{
+		int32_t *samples = bufs_buffer[i].buffer_;
+		utilReadMem( samples, &data, MIXER_SAMPLES * sizeof(int32_t) );
+		for ( n = 0; n < MIXER_SAMPLES; n++ )
+			samples[n] = utilRange( samples[n], -MIXER_MOST, MIXER_MOST );
+	}
 }

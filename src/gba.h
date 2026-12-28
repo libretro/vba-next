@@ -113,7 +113,9 @@ extern uint64_t joy;
 extern void (*cpuSaveGameFunc)(uint32_t,uint8_t);
 
 extern bool CPUReadState(const uint8_t * data, unsigned size);
+/* Returns the bytes that it wrote, or 0 if it needs more than size */
 extern unsigned CPUWriteState(uint8_t* data, unsigned size);
+extern unsigned CPUStateSize(void);
 #ifdef LOAD_FROM_MEMORY
 extern int CPULoadRomData(const char *data, int size);
 #else

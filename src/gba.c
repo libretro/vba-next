@@ -957,7 +957,7 @@ static INLINE uint32_t CPUReadMemory(uint32_t address)
          break;
 		case 14:
       case 15:
-		  	value = flashRead(address) * 0x01010101;
+		  	value = flashRead(address) * 0x01010101u;
             break;
 		default:
 unreadable:
@@ -1509,6 +1509,9 @@ static void BIOS_BitUnPack(void)
 		return;
 
 	bits = CPUReadByte(header+2);
+	/* With 0 it would never end. */
+	if (bits != 1 && bits != 2 && bits != 4 && bits != 8)
+		return;
 	revbits = 8 - bits;
 	/* uint32_t value = 0; */
 	base = CPUReadMemory(header+4);
@@ -1553,6 +1556,9 @@ static void BIOS_BitUnPack(void)
 	}
 }
 
+/* More than there is memory for */
+#define AFFINE_SETS 0x10000
+
 static void BIOS_BgAffineSet (void)
 {
    int i;
@@ -1560,7 +1566,7 @@ static void BIOS_BgAffineSet (void)
 	uint32_t dest = bus.reg[1].I;
 	int num  = bus.reg[2].I;
 
-	for(i = 0; i < num; i++)
+	for(i = 0; i < num && i < AFFINE_SETS; i++)
 	{
 		int32_t cy;
 		int16_t dispx;
@@ -2192,7 +2198,7 @@ static void BIOS_ObjAffineSet (void)
 
 	{
 		int i;
-		for(i = 0; i < num; i++) {
+		for(i = 0; i < num && i < AFFINE_SETS; i++) {
 		int16_t ry;
 		uint16_t theta;
 		int32_t a;
@@ -8715,9 +8721,30 @@ static INLINE int CPUUpdateTicks (void)
           graphics.layerEnable = io_registers[REG_DISPCNT]; \
   }
 
+/* The bytes of a state up to the clock of the cartridge: older states end there. */
+static unsigned stateSize(int version)
+{
+	unsigned size = sizeof(int) + 16 + sizeof(int) + sizeof(bus.reg) +
+		utilDataSize(saveGameStruct) + 2 * sizeof(int) +
+		0x8000 + 0x400 + 0x40000 + 0x20000 + 0x400 + 0x400 +
+		eepromStateSize(version) + flashStateSize() + soundStateSize() +
+		rtcStateSize();
+	if (version < SAVE_GAME_VERSION_11)
+		size += 4 * PIX_BUFFER_SCREEN_WIDTH * 160;
+	return size;
+}
+
+unsigned CPUStateSize(void)
+{
+	return stateSize(SAVE_GAME_VERSION) + sizeof(int) + soundMixerSize();
+}
+
 unsigned CPUWriteState(uint8_t* data, unsigned size)
 {
 	uint8_t *orig = data;
+
+	if (size < CPUStateSize())
+		return 0;
 
 	utilWriteIntMem(&data, SAVE_GAME_VERSION);
 	utilWriteMem(&data, &rom[0xa0], 16);
@@ -8746,6 +8773,8 @@ unsigned CPUWriteState(uint8_t* data, unsigned size)
 	flashSaveGameMem(&data);
 	soundSaveGameMem(&data);
 	rtcSaveGameMem(&data);
+	/* Older versions stop here. */
+	utilWriteIntMem(&data, cpuDmaTicksToUpdate);
 	soundSaveMixer(&data);
 
 	return (ptrdiff_t)data - (ptrdiff_t)orig;
@@ -8834,7 +8863,7 @@ static bool CPUSetupBuffers(void)
 		return false;
 	}
 
-	memset(rom, 0, 0x2000000);
+	/* CPULoadRomGeneric fills what the program leaves of rom. */
 	memset(workRAM, 1, 0x40000);
 	memset(bios, 1, 0x4000);
 	memset(internalRAM, 1, 0x8000);
@@ -8893,10 +8922,6 @@ static void CPULoadRomGeneric(uint8_t *whereToLoad)
    char cartridgeCode[4];
    uint16_t *temp;
 
-	/*load cartridge code */
-	memcpy(cartridgeCode, whereToLoad + 0xAC, 4);
-	applyCartridgeOverride(cartridgeCode);
-
 	temp = (uint16_t *)(rom+((romSize+1)&~1));
 
 	for(i = (romSize+1)&~1; i < 0x2000000; i+=2)
@@ -8904,24 +8929,27 @@ static void CPULoadRomGeneric(uint8_t *whereToLoad)
 		WRITE16LE(temp, (i >> 1) & 0xFFFF);
 		temp++;
 	}
+
+	/*load cartridge code */
+	memcpy(cartridgeCode, whereToLoad + 0xAC, 4);
+	applyCartridgeOverride(cartridgeCode);
 }
 
+/* Loads a file, or as much of it as fits in *size bytes, which has those that were
+ * loaded afterwards */
 static uint8_t *utilLoad(const char *file, uint8_t *data, int *size)
 {
+   int64_t length;
    RFILE *fp = filestream_open(file, RETRO_VFS_FILE_ACCESS_READ,
          RETRO_VFS_FILE_ACCESS_HINT_NONE);
    if (!fp)
       return NULL;
 
-   filestream_seek(fp, 0, SEEK_END); /*go to end*/
-   *size = filestream_tell(fp); /* get position at end (length)*/
-   filestream_rewind(fp);
-
-   /* All call sites pass a non-NULL pre-allocated buffer; the malloc-on-NULL
-    * branch this function used to carry was dead code, so the contract is
-    * now explicit: data must be a writable buffer of at least *size bytes. */
-   filestream_read(fp, data, *size);
+   length = filestream_read(fp, data, *size);
    filestream_close(fp);
+   if (length <= 0)
+      return NULL;
+   *size = (int)length;
    return data;
 }
 
@@ -8933,10 +8961,18 @@ int CPULoadRomData(const char *data, int size)
 	if (!CPUSetupBuffers())
       return 0;
 
+	if (!data || size <= 0)
+      return 0;
+
+	/* Nothing of a file that is larger than a cartridge can be is past its end. */
+	if (size > 0x2000000)
+		size = 0x2000000;
 	whereToLoad = rom;
 	romSize     = (size % 2 == 0) ? size    : size + 1;
 
 	memcpy(whereToLoad, data, size);
+	if (size & 1)
+		rom[size] = 0;
 
    CPULoadRomGeneric(whereToLoad);
 
@@ -8951,14 +8987,13 @@ int CPULoadRom(const char * file)
 
 	whereToLoad = rom;
 
-	if (file)
+	if(!file || !utilLoad(file, whereToLoad, &romSize))
 	{
-		if(!utilLoad(file, whereToLoad, &romSize))
-      {
-         CPUCleanUp();
-         return 0;
-      }
+		CPUCleanUp();
+		return 0;
 	}
+	if (romSize & 1)
+		rom[romSize++] = 0;
 
    CPULoadRomGeneric(whereToLoad);
 
@@ -10046,44 +10081,74 @@ static void postRender() {
       	renderfunc_type = 2; \
 }
 
+/* The values that are not registers have to be within what the program can make
+ * them. A damaged state has anything there, and they index memory or are the time
+ * until something happens. */
+static int stateTicks(int ticks, int clock)
+{
+	return utilRange(ticks, 1, 0x10000 << clock);
+}
+
+static void checkState(void)
+{
+	const int line = R_VCOUNT % 228;
+
+	R_VCOUNT = (uint16_t)line;
+	io_registers[REG_DISPSTAT] = (io_registers[REG_DISPSTAT] & ~1) |
+		(line >= 160 ? 1 : 0);
+	graphics.lcdTicks = utilRange(graphics.lcdTicks, 1, 1232);
+	timer0ClockReload = utilRange(timer0ClockReload, 0, 10);
+	timer1ClockReload = utilRange(timer1ClockReload, 0, 10);
+	timer2ClockReload = utilRange(timer2ClockReload, 0, 10);
+	timer3ClockReload = utilRange(timer3ClockReload, 0, 10);
+	timer0Reload &= 0xFFFF;
+	timer1Reload &= 0xFFFF;
+	timer2Reload &= 0xFFFF;
+	timer3Reload &= 0xFFFF;
+	if (timer0On)
+		timer0Ticks = stateTicks(timer0Ticks, timer0ClockReload);
+	if (timer1On)
+		timer1Ticks = stateTicks(timer1Ticks, timer1ClockReload);
+	if (timer2On)
+		timer2Ticks = stateTicks(timer2Ticks, timer2ClockReload);
+	if (timer3On)
+		timer3Ticks = stateTicks(timer3Ticks, timer3ClockReload);
+}
+
 bool CPUReadState(const uint8_t* data, unsigned size)
 {
 	int version;
 	char romname[16];
-	/* Track the end of the input buffer so each read can be bounds-checked.
-	 * Frontends should pass the same `size` they got from retro_serialize_size,
-	 * but a misbehaving or malicious caller could pass a smaller buffer. */
 	const uint8_t* const data_end = data + size;
-	#define BOUNDS_CHECK(n) do { \
-		if ((size_t)(data_end - data) < (size_t)(n)) return false; \
-	} while (0)
 
-	BOUNDS_CHECK(sizeof(int));
+	/* Frontends should pass the same size that they got from retro_serialize_size,
+	 * but a file can be shorter. Nothing changes then. */
+	if (size < sizeof(int))
+		return false;
 	version = utilReadIntMem(&data);
 	/* Accept the current version and the immediately previous one
 	 * (v10 -> v11 changed pix removal and EEPROM layout). */
 	if (version != SAVE_GAME_VERSION && version != SAVE_GAME_VERSION_10)
 		return false;
+	if (size < stateSize(version))
+		return false;
 
-	BOUNDS_CHECK(16);
 	utilReadMem(romname, &data, 16);
 	if (memcmp(&rom[0xa0], romname, 16) != 0)
 		return false;
 
 	/* Don't care about use bios ... */
-	BOUNDS_CHECK(sizeof(int));
 	utilReadIntMem(&data);
 
 	idleRunning = false;
-	BOUNDS_CHECK(sizeof(bus.reg));
 	utilReadMem(&bus.reg[0], &data, sizeof(bus.reg));
 
 	utilReadDataMem(&data, saveGameStruct);
 	resultN = savedN ? 0x80000000 : 0;
 	resultZ = !savedZ;
 	SET_V(savedV);
+	checkState();
 
-	BOUNDS_CHECK(2 * sizeof(int));
 	stopState = utilReadIntMem(&data) ? true : false;
 
 	IRQTicks = utilReadIntMem(&data);
@@ -10095,7 +10160,6 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 		IRQTicks = 0;
 	}
 
-	BOUNDS_CHECK(0x8000 + 0x400 + 0x40000 + 0x20000 + 0x400 + 0x400);
 	utilReadMem(internalRAM, &data, 0x8000);
 	utilReadMem(paletteRAM, &data, 0x400);
 	utilReadMem(workRAM, &data, 0x40000);
@@ -10105,7 +10169,6 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 		/* v10 saved a 160KB framebuffer mirror here. Skip past it -
 		 * the renderer overwrites pix on the next scanline anyway. */
 		const size_t old_pix_bytes = 4 * PIX_BUFFER_SCREEN_WIDTH * 160;
-		BOUNDS_CHECK(old_pix_bytes);
 		data += old_pix_bytes;
 	}
 	utilReadMem(ioMem, &data, 0x400);
@@ -10114,10 +10177,12 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 	flashReadGameMem(&data, version);
 	soundReadGameMem(&data, version);
 	rtcReadGameMem(&data);
-	if (data < data_end)
+	cpuDmaTicksToUpdate = 0;
+	if (size >= stateSize(version) + soundMixerSize() + sizeof(int))
+	{
+		cpuDmaTicksToUpdate = utilRange(utilReadIntMem(&data), 0, 0x1000000);
 		soundReadMixer(data, (size_t)(data_end - data));
-
-	#undef BOUNDS_CHECK
+	}
 
 	/*// Copypasta stuff ... */
 	/* set pointers! */
@@ -11391,6 +11456,7 @@ void CPUReset (void)
 
 
 	cpuDmaLast = 0;
+	cpuDmaTicksToUpdate = 0;
 	cpuDmaRunning = false;
 }
 
@@ -11881,7 +11947,15 @@ void CPULoop (void)
 
 	do
 	{
-		if(!holdState)
+		if(cpuDmaTicksToUpdate > 0)
+		{
+			/* The last call ended before a DMA did: the CPU still has to wait. */
+			clockTicks = (cpuDmaTicksToUpdate < cpuNextEvent) ?
+				cpuDmaTicksToUpdate : cpuNextEvent;
+			cpuDmaTicksToUpdate -= clockTicks;
+			cpuNextEvent = clockTicks;
+		}
+		else if(!holdState)
 		{
 			if((idleCheck || cpuTotalTicks >= idleNext) && idleSkip())
 				;                      /* It is time for the next one */
@@ -12181,6 +12255,14 @@ updateLoop:
 
 			if(cpuDmaTicksToUpdate > 0)
 			{
+				/* The next call goes on with a DMA that takes longer than a frame.
+				 * Those for the sound may never end, if a timer is too fast. */
+				if(ticks <= 0)
+				{
+					if(remainingTicks > 0)
+						cpuDmaTicksToUpdate += remainingTicks;
+					break;
+				}
 				if(cpuDmaTicksToUpdate > cpuNextEvent)
 					clockTicks = cpuNextEvent;
 				else

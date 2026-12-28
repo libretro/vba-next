@@ -25,6 +25,7 @@ void soundTimerOverflow( int which );
 void process_sound_tick_fn (void);
 void soundSaveGameMem(uint8_t **data);
 void soundReadGameMem(const uint8_t **data, int version);
+unsigned soundStateSize(void);
 /* What the mixer has not given out yet, for the sound to go on after a state is
  * loaded as if nothing had happened. It is at the end of states, after all that
  * older versions read, and older states do not have it. */

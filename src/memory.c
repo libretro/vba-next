@@ -35,6 +35,19 @@ void utilWriteDataMem(uint8_t **data, variable_desc *desc)
 	}
 }
 
+unsigned utilDataSize(const variable_desc *desc)
+{
+	unsigned size = 0;
+	for (; desc->address; desc++)
+		size += desc->size;
+	return size;
+}
+
+int utilRange(int value, int least, int most)
+{
+	return (value < least) ? least : (value > most) ? most : value;
+}
+
 int utilReadIntMem(const uint8_t **data)
 {
 	int res;
@@ -55,6 +68,9 @@ void utilReadDataMem(const uint8_t **data, variable_desc *desc)
 	while (desc->address)
 	{
 		utilReadMem(desc->address, data, desc->size);
+		/* These are bool, which can only be 0 or 1. */
+		if (desc->size == 1)
+			*(uint8_t *)desc->address = *(uint8_t *)desc->address != 0;
 		desc++;
 	}
 }
@@ -116,6 +132,14 @@ void flashReadGameMem(const uint8_t **data, int version)
 {
 	(void)version;
 	utilReadDataMem(data, flashSaveData3);
+	flashBank &= 1;
+	if (flashSize != 0x10000 && flashSize != 0x20000)
+		flashSize = 0x10000;
+}
+
+unsigned flashStateSize(void)
+{
+	return utilDataSize(flashSaveData3);
 }
 
 void flashSetSize(int size)
@@ -363,6 +387,21 @@ void eepromReadGameMem(const uint8_t **data, int version)
 		utilReadDataMem(data, eepromSaveData);
 	eepromSize = utilReadIntMem(data);
 	utilReadMem(eepromData, data, 0x2000);
+	eepromSize = (eepromSize == 0x2000) ? 0x2000 : 512;
+	eepromAddress &= 0x3FF;
+	eepromByte = utilRange(eepromByte, 0, 8);
+	/* The last bit of data is the 64th one. */
+	if (eepromMode == EEPROM_READDATA2)
+	{
+		eepromBits = utilRange(eepromBits, 0, 0x3F);
+		eepromByte = eepromBits >> 3;
+	}
+}
+
+unsigned eepromStateSize(int version)
+{
+	return utilDataSize((version < SAVE_GAME_VERSION_11) ?
+		eepromSaveData_v10 : eepromSaveData) + sizeof(int) + 0x2000;
 }
 
 int eepromRead (void)
@@ -417,8 +456,9 @@ void eepromWrite(uint8_t value)
          eepromMode = EEPROM_READADDRESS;
          break;
       case EEPROM_READADDRESS:
-         eepromBuffer[eepromByte] <<= 1;
-         eepromBuffer[eepromByte] |= bit;
+         /* A transfer of another length has more bits than there is place for. */
+         eepromBuffer[eepromByte & 15] <<= 1;
+         eepromBuffer[eepromByte & 15] |= bit;
          eepromBits++;
          if((eepromBits & 7) == 0) {
             eepromByte++;
@@ -427,7 +467,8 @@ void eepromWrite(uint8_t value)
             if(eepromBits == 0x11) {
                eepromInUse = true;
                eepromSize = 0x2000;
-               eepromAddress = ((eepromBuffer[0] & 0x3F) << 8) |
+               /* Only 10 of the 14 bits matter: it has 1024 blocks. */
+               eepromAddress = ((eepromBuffer[0] & 0x03) << 8) |
                   ((eepromBuffer[1] & 0xFF));
                if(!(eepromBuffer[0] & 0x40)) {
                   eepromBuffer[0] = bit;
@@ -793,5 +834,19 @@ void rtcSaveGameMem(uint8_t **data)
 void rtcReadGameMem(const uint8_t **data)
 {
 	utilReadMem(&rtcClockData, data, sizeof(rtcClockData));
+	rtcClockData.dataLen = utilRange(rtcClockData.dataLen, 0,
+		sizeof(rtcClockData.data));
+	/* It is over when it gets to the end, so it can not start there. */
+	if (rtcClockData.bits < 0 || rtcClockData.bits >=
+		((rtcClockData.state == COMMAND) ? 8 : 8 * rtcClockData.dataLen))
+	{
+		rtcClockData.bits = 0;
+		rtcClockData.state = IDLE;
+	}
+}
+
+unsigned rtcStateSize(void)
+{
+	return sizeof(rtcClockData);
 }
 

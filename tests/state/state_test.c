@@ -1,0 +1,321 @@
+/* Save states: that a program goes on exactly as it did, with the same sound, and
+ * that damaged ones do no harm. Also other things that a program or a file must not
+ * be able to do, which end up in the same places. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libretro.h"
+
+#define IMAGE_SIZE   0x10000
+#define FRAMES       12
+#define DAMAGED      400      /* States with random changes */
+#define MAX_SAMPLES  (64 * 1024)
+
+/* Plays noise from the ROM with a FIFO, timer 0 and DMA 1, and a square wave, and
+ * counts in EWRAM. The last word sets the timer. */
+static const unsigned long sound_code[] = {
+   0xe3a00301UL, 0xe3a01080UL, 0xe1c018b4UL, 0xe3a01c0bUL,
+   0xe381100fUL, 0xe1c018b2UL, 0xe3a01077UL, 0xe3811cffUL,
+   0xe1c018b0UL, 0xe3a01a0fUL, 0xe38110b0UL, 0xe1c016b2UL,
+   0xe3a01c85UL, 0xe1c016b4UL, 0xe3a02302UL, 0xe2822b01UL,
+   0xe58020bcUL, 0xe28030a0UL, 0xe58030c0UL, 0xe3a014b6UL,
+   0xe3811501UL, 0xe3811004UL, 0xe58010c4UL, 0xe59f1010UL,
+   0xe5801100UL, 0xe3a05402UL, 0xe2844001UL, 0xe5854000UL,
+   0xeafffffcUL, 0x0080fb00UL
+};
+#define TIMER_WORD (sizeof(sound_code) / sizeof(sound_code[0]) - 1)
+
+/* Writes to the last block of an EEPROM, with all of the address bits that do not
+ * matter set too: 0xBF and 7 times 0xFF. Then it sends much longer transfers than
+ * there are. */
+static const unsigned long eeprom_code[] = {
+   0xe3a00301UL, 0xe3a05402UL, 0xe3e01000UL, 0xe3a02b01UL,
+   0xe4851004UL, 0xe2522001UL, 0x1afffffcUL, 0xe3a05402UL,
+   0xe3a0640dUL, 0xe3a01000UL, 0xe1c510b2UL, 0xe1c512b2UL,
+   0xe3a04051UL, 0xeb000007UL, 0xe3a04b02UL, 0xeb000005UL,
+   0xe3a04b02UL, 0xeb000003UL, 0xe3a01001UL, 0xe2855a01UL,
+   0xe5851000UL, 0xeafffffeUL, 0xe58050d4UL, 0xe58060d8UL,
+   0xe3847102UL, 0xe58070dcUL, 0xe12fff1eUL
+};
+
+static unsigned char image[IMAGE_SIZE];
+static unsigned char *state, *state2, *changed;
+static short samples[2][MAX_SAMPLES];
+static size_t sample_count[2];
+static int recording = -1;
+static unsigned long picture;
+static unsigned long seed = 1;
+
+static unsigned long rnd(unsigned long n)
+{
+   seed ^= (seed << 13) & 0xFFFFFFFFUL;
+   seed ^= seed >> 17;
+   seed ^= (seed << 5) & 0xFFFFFFFFUL;
+   return (seed >> 4) % n;
+}
+
+static void put_word(unsigned char *p, unsigned long w)
+{
+   p[0] = (unsigned char)(w & 0xff);
+   p[1] = (unsigned char)((w >> 8) & 0xff);
+   p[2] = (unsigned char)((w >> 16) & 0xff);
+   p[3] = (unsigned char)((w >> 24) & 0xff);
+}
+
+static void video_cb(const void *data, unsigned width, unsigned height,
+      size_t pitch)
+{
+   unsigned x, y;
+   if (!data)
+      return;
+   for (y = 0; y < height; y++)
+      for (x = 0; x < width * 2; x++)
+         picture = (picture * 33 +
+               ((const unsigned char*)data)[y * pitch + x]) & 0xFFFFFFFFUL;
+}
+
+static bool environ_cb(unsigned cmd, void *data)
+{
+   (void)data;
+   return cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT;
+}
+
+static size_t audio_batch_cb(const int16_t *data, size_t frames)
+{
+   size_t i;
+   if (recording >= 0)
+      for (i = 0; i < frames * 2; i++)
+         if (sample_count[recording] < MAX_SAMPLES)
+            samples[recording][sample_count[recording]++] = data[i];
+   return frames;
+}
+
+static void audio_cb(int16_t left, int16_t right)
+{
+   int16_t frame[2];
+   frame[0] = left;
+   frame[1] = right;
+   audio_batch_cb(frame, 1);
+}
+
+static void input_poll_cb(void) { }
+
+static int16_t input_state_cb(unsigned port, unsigned device,
+      unsigned index, unsigned id)
+{
+   (void)port;
+   (void)device;
+   (void)index;
+   (void)id;
+   return 0;
+}
+
+static void run(int frames)
+{
+   while (frames--)
+      retro_run();
+}
+
+static int load(const void *data, size_t size)
+{
+   struct retro_game_info info;
+   memset(&info, 0, sizeof(info));
+   info.data = data;
+   info.size = size;
+   return retro_load_game(&info);
+}
+
+static int load_code(const unsigned long *code, size_t words)
+{
+   size_t i;
+   memset(image, 0, sizeof(image));
+   put_word(image, 0xea00002eUL); /* b 0x080000c0 */
+   image[0xb2] = 0x96;
+   for (i = 0; i < words; i++)
+      put_word(image + 0xc0 + i * 4, code[i]);
+   for (i = 0x400; i < sizeof(image); i++)
+      image[i] = (unsigned char)rnd(256);
+   return load(image, sizeof(image));
+}
+
+static int same_sound(void)
+{
+   return sample_count[0] && sample_count[0] == sample_count[1] &&
+      !memcmp(samples[0], samples[1], sample_count[0] * sizeof(short));
+}
+
+static int result(int ok, const char *name)
+{
+   printf("%s %s\n", ok ? "ok  " : "FAIL", name);
+   return ok ? 0 : 1;
+}
+
+static int check_repeat(size_t size)
+{
+   unsigned long pictures[2];
+   int i, failed = 0;
+
+   sample_count[0] = sample_count[1] = 0;
+   if (!retro_serialize(state, size))
+      return result(0, "save");
+   for (i = 0; i < 2; i++)
+   {
+      picture   = 0;
+      recording = i;
+      run(FRAMES);
+      recording = -1;
+      pictures[i] = picture;
+      if (!retro_serialize(i ? changed : state2, size) ||
+            !retro_unserialize(state, size))
+         return result(0, "save and load");
+   }
+   failed += result(!memcmp(state2, changed, size) &&
+         pictures[0] == pictures[1], "a loaded state goes on as it did");
+   failed += result(same_sound(), "with the same sound");
+
+   /* What frontends do to hide the latency of a program */
+   sample_count[1] = 0;
+   for (i = 0; i < FRAMES; i++)
+   {
+      recording = 1;
+      run(1);
+      recording = -1;
+      retro_serialize(state2, size);
+      run(1);
+      retro_unserialize(state2, size);
+   }
+   failed += result(same_sound(), "the same sound if each frame loads a state");
+   return failed;
+}
+
+static int check_sizes(size_t size, size_t old_size)
+{
+   int failed = 0;
+   size_t i;
+
+   memset(changed, 0x55, size);
+   failed += result(!retro_serialize(changed, size - 1), "a buffer that is too short");
+   for (i = 0; i < size && changed[i] == 0x55; i++);
+   failed += result(i == size, "nothing written to it");
+
+   retro_serialize(state, size);
+   run(1);
+   retro_serialize(state2, size);
+   failed += result(!retro_unserialize(state, old_size - 1) &&
+         !retro_unserialize(state, 2), "a state that is cut off");
+   retro_serialize(changed, size);
+   failed += result(!memcmp(changed, state2, size), "nothing loaded from it");
+   failed += result(retro_unserialize(state, old_size), "a state without the mixer");
+   return failed;
+}
+
+/* Changes some words, mostly out of the big blocks of memory, and runs it */
+static void run_damaged(size_t size)
+{
+   static const unsigned long values[] = { 0xFFFFFFFFUL, 0x7FFFFFFFUL,
+      0x80000000UL, 0, 1, 0x20, 0xFFFF, 0x10000 };
+   unsigned long count = 1 + rnd(12);
+
+   memcpy(changed, state, size);
+   while (count--)
+   {
+      unsigned long at = rnd(8) ? rnd(700) : rnd((unsigned long)size / 4) * 4;
+      if (!rnd(3))
+         at = (unsigned long)size - 7200 + rnd(550);
+      if (!rnd(4))
+         at = 0x48000 + 0x20000 + 0xC00 + 200 + rnd(1000);
+      if (at < 24)
+         at += 24;     /* The version and the name have to be the same */
+      if (at > size - 4)
+         at = (unsigned long)size - 4;
+      put_word(changed + at, rnd(3) ? values[rnd(8)] : rnd(0x10000000));
+   }
+   retro_unserialize(changed, size);
+   run(2);
+   retro_serialize(state2, size);
+}
+
+static int check_eeprom(void)
+{
+   const unsigned char *save;
+   int i;
+
+   if (!load_code(eeprom_code, sizeof(eeprom_code) / sizeof(eeprom_code[0])))
+      return result(0, "load the EEPROM program");
+   run(3);
+   /* 128 KB of flash, and then the EEPROM */
+   save = (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+   if (retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) > 0x20000)
+      save += 0x20000;
+   for (i = 1; i < 8 && save[0x1FF8 + i] == 0xFF; i++);
+   return result(save[0x1FF8] == 0xBF && i == 8, "the last block of the EEPROM");
+}
+
+int main(void)
+{
+   unsigned long fast[sizeof(sound_code) / sizeof(sound_code[0])];
+   unsigned char *large;
+   size_t size, old_size;
+   int failed = 0, i;
+
+   retro_set_environment(environ_cb);
+   retro_set_video_refresh(video_cb);
+   retro_set_audio_sample(audio_cb);
+   retro_set_audio_sample_batch(audio_batch_cb);
+   retro_set_input_poll(input_poll_cb);
+   retro_set_input_state(input_state_cb);
+   retro_init();
+
+   if (!load_code(sound_code, TIMER_WORD + 1))
+   {
+      printf("FAIL load\n");
+      return 1;
+   }
+   size     = retro_serialize_size();
+   old_size = 569336;   /* Of version 11 before it had the mixer */
+   state    = (unsigned char*)malloc(size);
+   state2   = (unsigned char*)malloc(size);
+   changed  = (unsigned char*)malloc(size);
+   if (!state || !state2 || !changed)
+      return 1;
+   memset(state2, 0, size);
+   memset(changed, 0, size);
+
+   run(5);
+   failed += check_repeat(size);
+   failed += check_sizes(size, old_size);
+   retro_serialize(state, size);
+   for (i = 0; i < DAMAGED; i++)
+      run_damaged(size);
+   failed += result(1, "damaged states");
+
+   failed += check_eeprom();
+
+   /* A timer that overflows in each cycle: the DMA for its samples takes longer */
+   memcpy(fast, sound_code, sizeof(fast));
+   fast[TIMER_WORD] = 0x0080FFFFUL;
+   load_code(fast, TIMER_WORD + 1);
+   run(3);
+   failed += result(1, "a FIFO that is too fast");
+
+   /* More than a cartridge has */
+   large = (unsigned char*)calloc(1, 0x2000000 + 0x10001);
+   if (large)
+   {
+      memcpy(large, image, sizeof(image));
+      failed += result(load(large, 0x2000000 + 0x10001), "a file that is too large");
+      run(1);
+      failed += result(load(large, 0x10001), "a file with an odd size");
+      run(1);
+      free(large);
+   }
+   retro_deinit();
+
+   free(state);
+   free(state2);
+   free(changed);
+   printf("%s\n", failed ? "FAILED" : "PASSED");
+   return failed != 0;
+}

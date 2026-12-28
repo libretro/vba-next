@@ -206,8 +206,8 @@ void retro_init(void)
 
    /* Conservative initial value so retro_serialize_size() is meaningful even
     * if called before retro_load_game (rare, but achievements / RAM-watch
-    * front-ends sometimes do). Gets overwritten with the measured size during
-    * gba_init -> CPUWriteState dry-run. */
+    * front-ends sometimes do). Gets overwritten with the real size in
+    * gba_init. */
    serialize_size = 700000;
 
 #if HAVE_HLE_BIOS
@@ -440,7 +440,6 @@ static int get_frameskip_code(void)
 static void gba_init(void)
 {
    bool usebios;
-   uint8_t * state_buf;
    struct retro_variable var = { 0 };
    bool rtc = false;
  
@@ -497,28 +496,7 @@ static void gba_init(void)
 
    soundReset();
 
-   /* Dry-run write to measure serialize_size. With v11 (pix removed) the state
-    * is ~570KB; 700KB gives ~25% headroom. retro_serialize then uses the
-    * measured size for the actual user-visible save buffer. */
-   #define SERIALIZE_DRYRUN_CAP 700000u
-   state_buf = (uint8_t *)malloc(SERIALIZE_DRYRUN_CAP);
-   if (!state_buf) {
-      /* Out of memory at boot - fall back to a conservative constant.
-       * Frontends will still get a valid (oversized) buffer from retro_serialize. */
-      serialize_size = SERIALIZE_DRYRUN_CAP;
-   } else {
-      serialize_size = CPUWriteState(state_buf, SERIALIZE_DRYRUN_CAP);
-      if (serialize_size >= SERIALIZE_DRYRUN_CAP) {
-         /* This indicates we just walked past the end of the dry-run buffer.
-          * Bump SERIALIZE_DRYRUN_CAP when a future SAVE_GAME_VERSION adds fields. */
-         if (log_cb)
-            log_cb(RETRO_LOG_ERROR,
-                   "[vbanext] dry-run state size %u exceeds %u-byte cap\n",
-                   serialize_size, SERIALIZE_DRYRUN_CAP);
-      }
-      free(state_buf);
-   }
-   #undef SERIALIZE_DRYRUN_CAP
+   serialize_size = CPUStateSize();
 
 #if USE_FRAME_SKIP
    SetFrameskip(get_frameskip_code());
@@ -684,7 +662,7 @@ size_t retro_serialize_size(void)
 
 bool retro_serialize(void *data, size_t size)
 {
-   return CPUWriteState((uint8_t*)data, size);
+   return CPUWriteState((uint8_t*)data, size) != 0;
 }
 
 bool retro_unserialize(const void *data, size_t size)
