@@ -237,8 +237,12 @@ static int obj_pixel(const u16 *attr, s32 x, s32 y)
          y = h - 1 - y;
    }
 
-   at = (a2 & 0x3FF) * 32 +
-      ((y / 8) * (w / 8) + x / 8) * (is8bpp ? 64 : 32);
+   if (read_ioreg(IO_DISPCNT) & 0x40)
+      at = (a2 & 0x3FF) * 32 +
+         ((y / 8) * (w / 8) + x / 8) * (is8bpp ? 64 : 32);
+   else     /* Rows of 32 tiles, or of 16 with 256 colors from an even one on */
+      at = (a2 & (is8bpp ? 0x3FE : 0x3FF)) * 32 + (y / 8) * 1024 +
+         (x / 8) * (is8bpp ? 64 : 32);
    color = tile_color(&vram[0x10000], 0x7FFF, at, x % 8, y % 8, is8bpp);
    if (!color)
       return 0;
@@ -561,6 +565,12 @@ static int check_scene(const char *what, u32 scene)
    {
       if (y % 6 == 5 && (scene & 1))
          move_object();
+      /* The order of the tiles of objects */
+      if (y % 6 == 2 && (scene & 6) == 2)
+      {
+         write_ioreg(IO_DISPCNT, read_ioreg(IO_DISPCNT) ^ 0x40);
+         CPUUpdateRegister(IO_DISPCNT, read_ioreg(IO_DISPCNT));
+      }
       draw_line(y);
       /* A few of the lines, as the model takes its time */
       if (y % 13 != scene % 13)
@@ -693,6 +703,40 @@ static int check_threads(void)
 }
 #endif
 
+/* What is kept of objects from one line to the next has to give the same picture as
+ * to look at them again in each line, which happens if OAM changes. The time to draw
+ * objects also ends in some lines, which the model does not know. */
+static int check_kept_objects(void)
+{
+   static u16 kept[160][240];
+   u32 scene, y;
+
+   for (scene = 0; scene < SCENES; scene++)
+   {
+      random_scene(scene % 5, 127, 1, 1);
+      load_scene();
+      for (y = 0; y < 160; y++)
+      {
+         draw_line(y);
+         memcpy(kept[y], pix + y * PIX_BUFFER_SCREEN_WIDTH, sizeof(kept[y]));
+      }
+      load_scene();
+      for (y = 0; y < 160; y++)
+      {
+         /* The last one is disabled */
+         u16 *attr = (u16*)oam + 127 * 4 + 1;
+         WRITE16LE(attr, (u16)y);
+         draw_line(y);
+         if (!memcmp(kept[y], pix + y * PIX_BUFFER_SCREEN_WIDTH, sizeof(kept[y])))
+            continue;
+         printf("FAIL kept objects, scene %u: line %u\n", scene, y);
+         return 1;
+      }
+   }
+   printf("ok   kept objects\n");
+   return 0;
+}
+
 int main(void)
 {
    static const struct {
@@ -743,6 +787,8 @@ int main(void)
          printf("ok   %s\n", tests[i].name);
       failed += (fails != 0);
    }
+
+   failed += check_kept_objects();
 
    /* Forced blank: a white line, whatever the scene has */
    write_ioreg(IO_DISPCNT, read_ioreg(IO_DISPCNT) | 0x80);

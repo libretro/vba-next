@@ -7561,27 +7561,45 @@ typedef struct
 	bool semi;               /* Whether there are semi-transparent ones */
 } obj_line;
 
-/* What the part of an object in a line needs to be drawn */
+/* What an object needs to be drawn */
 typedef struct
 {
-	uint32_t *pixels;        /* The line of objects */
-	uint8_t *window;         /* The line of the object window */
-	uint32_t *seen;          /* Those of the line of objects */
-	const uint16_t *palette;
-	uint32_t prio;           /* The flags of its pixels */
+	/* In all lines */
+	int top;                 /* The first line: from -255 to 255 */
+	uint32_t field_height;   /* Its lines, */
+	int cost;                /* and the time that each one takes */
 	int left;                /* Where the object starts: from -127 to 239 */
-	int start;               /* The part of it to draw, in the line */
-	int end;
+	int start;               /* The part of it in the line */
+	int stop;
+	uint32_t blocks;         /* As in obj_line */
+	uint32_t prio;           /* The flags of its pixels */
+	uint32_t priority;
+	uint32_t colors;         /* Where its palette is in that of all */
 	uint32_t width;
 	uint32_t height;
 	uint32_t tile;           /* Offset of the first tile in VRAM of objects, */
 	uint32_t pitch;          /* and from each row of tiles to the next one */
-	uint32_t row;            /* The line in the object: not in rotated ones */
+	int first_x;             /* Where the first tile is that is in the line, */
+	uint32_t first_tile;     /* its offset, and from each tile to the next one */
+	uint32_t step;
+	uint8_t mode;            /* 2 is for the object window */
+	bool affine;
+	bool bpp8;
+	bool mosaic;
 	bool flip;
+	bool flip_y;
+	bool outside;            /* Whether it is right of the screen, or */
+	bool unseen;             /* bitmap modes do not show it */
+	int dx;                  /* The matrix of rotated ones */
+	int dy;
+	int dmx;
+	int dmy;
+	/* In the last line that was drawn */
+	const uint16_t *palette;
+	int end;                 /* stop, or less for the window */
+	uint32_t row;            /* The line in the object: not in rotated ones */
 	int x;                   /* Rotated ones: where the first pixel is, */
 	int y;                   /* in 1/256 of a pixel */
-	int dx;
-	int dy;
 } obj_pos;
 
 #define OBJ_VRAM(offset) (&vram[0x10000 + ((offset) & 0x7FFF)])
@@ -7603,17 +7621,17 @@ typedef struct
  * mosaic to the object behind them. That can only be seen where there is an object,
  * unless there is mosaic: then the flags are kept in all pixels, and not in seen. */
 static FORCE_INLINE void objPixel(const int window, const int behind,
-	const obj_pos *obj, int x, uint32_t color)
+	obj_line *line, const obj_pos *obj, int x, uint32_t color)
 {
 	if(behind != BEHIND_MOSAIC)
 	{
-		const uint32_t priority = obj->prio >> 25;
+		const uint32_t priority = obj->priority;
 		const uint32_t pixel = 0xFU << ((x & 7) * 4);
-		uint32_t *seen = &obj->seen[(x + 8) >> 3];
+		uint32_t *seen = &line->seen[0][(x + 8) >> 3];
 		uint32_t i;
 
 		if(window && color)
-			obj->window[x] = 1;
+			line->window[x] = 1;
 		if(window ? (!behind || color) : (!behind && !color))
 			return;
 		if(!behind)
@@ -7635,22 +7653,22 @@ static FORCE_INLINE void objPixel(const int window, const int behind,
 		if(color)
 		{
 			seen[OBJ_ALL * 32] |= pixel;
-			obj->pixels[x] = obj->palette[color] | obj->prio;
+			line->pixels[x] = obj->palette[color] | obj->prio;
 		}
 		return;
 	}
 	if(color)
 	{
 		if(window)
-			obj->window[x] = 1;
-		else if(obj->prio < (obj->pixels[x] & 0xFE000000))
-			obj->pixels[x] = obj->palette[color] | obj->prio;
+			line->window[x] = 1;
+		else if(obj->prio < (line->pixels[x] & 0xFE000000))
+			line->pixels[x] = obj->palette[color] | obj->prio;
 	}
 	else if(behind)
 	{
-		const uint32_t pixel = obj->pixels[x];
+		const uint32_t pixel = line->pixels[x];
 		if(obj->prio < (pixel & 0xFE000000))
-			obj->pixels[x] = (pixel & ~(OBJ_PRIORITY | OBJ_NO_MOSAIC)) |
+			line->pixels[x] = (pixel & ~(OBJ_PRIORITY | OBJ_NO_MOSAIC)) |
 				(obj->prio & ~OBJ_SEMI);
 	}
 }
@@ -7689,23 +7707,19 @@ static FORCE_INLINE uint32_t seenPixels8(uint32_t pixels)
 /* An object without rotation nor mosaic. This looks at 8 pixels at once. Those out
  * of the line are there already, with the best priority. */
 static FORCE_INLINE void drawObjTiles(const int behind, const int bpp8,
-	const obj_pos *obj)
+	obj_line *objects, const obj_pos *obj)
 {
-	const uint32_t size = bpp8 ? 64 : 32;
-	const uint32_t step = obj->flip ? 0u - size : size;
-	const uint32_t shift = (obj->left & 7) * 4;
+	const uint32_t step = obj->step;
 	const uint32_t prio = obj->prio;
-	const uint32_t priority = prio >> 25;
 	const uint16_t *palette = obj->palette;
 	const bool flip = obj->flip;
 	const int end = obj->end;
-	const uint32_t first = (uint32_t)(obj->start - obj->left) >> 3;
-	int x = obj->left + (int)(first << 3);
-	uint32_t *all = &obj->seen[OBJ_ALL * 32 + ((x + 8) >> 3)];
-	uint32_t *same = all - (OBJ_ALL - priority) * 32;
-	uint32_t tile = obj->tile + (obj->row >> 3) * obj->pitch +
-		(obj->row & 7) * (bpp8 ? 8 : 4) + first * step +
-		(flip ? ((obj->width >> 3) - 1) * size : 0);
+	int x = obj->first_x;
+	const uint32_t shift = (x & 7) * 4;
+	uint32_t *all = &objects->seen[OBJ_ALL][(x + 8) >> 3];
+	uint32_t *same = &objects->seen[obj->priority][(x + 8) >> 3];
+	uint32_t tile = obj->first_tile + (obj->row >> 3) * obj->pitch +
+		(obj->row & 7) * (bpp8 ? 8 : 4);
 
 	for(; x < end; x += 8, all++, same++, tile += step)
 	{
@@ -7768,7 +7782,7 @@ static FORCE_INLINE void drawObjTiles(const int behind, const int bpp8,
 			continue;
 		SEEN_SET(all, opaque);
 
-		line = obj->pixels + x;
+		line = objects->pixels + x;
 		if(bpp8)
 		{
 			SEEN_PIXEL8(0, left);  SEEN_PIXEL8(1, left);
@@ -7786,10 +7800,10 @@ static FORCE_INLINE void drawObjTiles(const int behind, const int bpp8,
 }
 
 #define OBJ_PIXEL(n, shift, mask) \
-	objPixel(window, behind, obj, x + (n), (pixels >> (shift)) & (mask))
+	objPixel(window, behind, line, obj, x + (n), (pixels >> (shift)) & (mask))
 
 static FORCE_INLINE void drawObjRow(const int window, const int behind,
-	const int bpp8, const obj_pos *obj)
+	const int bpp8, obj_line *line, const obj_pos *obj)
 {
 	const uint32_t last = (obj->width >> 3) - 1;
 	const uint32_t row = obj->tile + (obj->row >> 3) * obj->pitch +
@@ -7836,7 +7850,8 @@ static FORCE_INLINE void drawObjRow(const int window, const int behind,
 			}
 			for(i = 0; i < 8; i++)
 				if(x + i >= start && x + i < end)
-					objPixel(window, behind, obj, x + i, data[flip ? 7 - i : i]);
+					objPixel(window, behind, line, obj, x + i,
+						data[flip ? 7 - i : i]);
 		}
 		else
 		{
@@ -7875,7 +7890,7 @@ static FORCE_INLINE void drawObjRow(const int window, const int behind,
 	((uint32_t)((at_x) >> 8) < width && (uint32_t)((at_y) >> 8) < height)
 
 static FORCE_INLINE void drawObjAffine(const int window, const int behind,
-	const int bpp8, const obj_pos *obj)
+	const int bpp8, obj_line *line, const obj_pos *obj)
 {
 	const uint32_t width = obj->width;
 	const uint32_t height = obj->height;
@@ -7913,21 +7928,21 @@ static FORCE_INLINE void drawObjAffine(const int window, const int behind,
 			color = *OBJ_VRAM(tile + (px >> 3) * 32 + (py & 7) * 4 + ((px & 7) >> 1));
 			color = (px & 1) ? color >> 4 : color & 0xF;
 		}
-		objPixel(window, behind, obj, x, color);
+		objPixel(window, behind, line, obj, x, color);
 	}
 }
 
 /* at is copied, for the compiler to know that drawing does not change it */
 #define DRAW_OBJ(window, behind, bpp8) \
-static void drawObj##window##behind##bpp8(const obj_pos *at, bool affine) \
+static void drawObj##window##behind##bpp8(obj_line *line, const obj_pos *at) \
 { \
 	const obj_pos obj = *at; \
-	if(affine) \
-		drawObjAffine(window, behind, bpp8, &obj); \
+	if(obj.affine) \
+		drawObjAffine(window, behind, bpp8, line, &obj); \
 	else if(!window && behind != BEHIND_MOSAIC) \
-		drawObjTiles(behind, bpp8, &obj); \
+		drawObjTiles(behind, bpp8, line, &obj); \
 	else \
-		drawObjRow(window, behind, bpp8, &obj); \
+		drawObjRow(window, behind, bpp8, line, &obj); \
 }
 
 DRAW_OBJ(0, 0, 0)
@@ -7943,7 +7958,7 @@ DRAW_OBJ(1, 1, 1)
 DRAW_OBJ(1, 2, 0)
 DRAW_OBJ(1, 2, 1)
 
-typedef void (*draw_obj_t)(const obj_pos *at, bool affine);
+typedef void (*draw_obj_t)(obj_line *line, const obj_pos *at);
 
 static const draw_obj_t drawObj[2][3][2] = {
 	{ { drawObj000, drawObj001 }, { drawObj010, drawObj011 },
@@ -8006,9 +8021,14 @@ static void findSeen(obj_line *line)
 typedef struct
 {
 	uint32_t oam[0x100];     /* OAM as it was in the last line */
+	uint32_t control;        /* The same for what matters of DISPCNT */
 	uint32_t lines[160][4];  /* A bit for each object */
-	bool valid;              /* Whether lines goes with it */
+	obj_pos objects[128];    /* Those that are in some line */
+	bool valid;              /* Whether both go with it */
 } obj_index;
+
+/* The bits of DISPCNT that objects depend on: the mode, and how tiles are ordered */
+#define OBJ_CONTROL 0x47
 
 #if THREADED_RENDERER
 static obj_index obj_indices[THREADED_RENDERER_COUNT];
@@ -8018,39 +8038,101 @@ static obj_index obj_indices[1];
 #define OBJ_INDEX obj_indices[0]
 #endif
 
+/* Works out what is the same for an object in all lines */
+static void findObject(obj_pos *obj, const uint16_t *all, uint32_t number,
+	uint32_t control)
+{
+	const uint16_t *entry = all + number * 4;
+	const uint32_t a0 = entry[0], a1 = entry[1], a2 = entry[2];
+	const uint8_t *size = obj_sizes[a0 >> 14][a1 >> 14];
+	const uint32_t twice = (a0 >> 9) & 1;
+	const uint32_t field_width = (uint32_t)size[0] << twice;
+	const uint32_t bytes = (a0 & 0x2000) ? 64 : 32;
+	uint32_t column;
+
+	obj->mode = (a0 >> 10) & 3;
+	obj->affine = (a0 & 0x0100) != 0;
+	obj->bpp8 = (a0 & 0x2000) != 0;
+	obj->mosaic = (a0 & 0x1000) && obj->mode != 2;
+	obj->flip = (a1 & 0x1000) != 0;
+	obj->flip_y = (a1 & 0x2000) != 0;
+	obj->width = size[0];
+	obj->height = size[1];
+	obj->field_height = (uint32_t)size[1] << twice;
+	obj->top = a0 & 0xFF;
+	if(obj->top + (int)obj->field_height > 256)
+		obj->top -= 256;
+
+	obj->left = a1 & 0x1FF;
+	if(obj->left + (int)field_width > 512)
+		obj->left -= 512;
+	obj->outside = obj->left >= 240;
+	if(obj->outside)
+		return;
+	obj->start = obj->left < 0 ? 0 : obj->left;
+	obj->stop = obj->left + (int)field_width;
+	obj->cost = obj->stop - obj->start;
+	if(obj->stop > 240)
+		obj->stop = 240;
+	obj->end = obj->stop;
+	obj->blocks = (obj->stop <= obj->start) ? 0 :
+		(2u << ((obj->stop - 1) >> 3)) - (1u << (obj->start >> 3));
+	obj->unseen = (control & 7) > 2 && (a2 & 0x3FF) < 512;
+
+	obj->tile = (a2 & ((obj->bpp8 && !(control & 0x40)) ? 0x3FE : 0x3FF)) * 32;
+	obj->pitch = (control & 0x40) ? obj->width * (bytes >> 3) : 1024;
+	obj->priority = (a2 >> 10) & 3;
+	obj->prio = (obj->priority << 25) | (obj->mode == 1 ? OBJ_SEMI : 0) |
+		(obj->mosaic ? 0 : OBJ_NO_MOSAIC);
+	obj->colors = obj->bpp8 ? 256 : 256 + (a2 >> 12) * 16;
+
+	if(obj->affine)
+	{
+		const uint16_t *matrix = &all[((a1 >> 9) & 0x1F) * 16];
+		obj->dx = (int16_t)matrix[3];
+		obj->dmx = (int16_t)matrix[7];
+		obj->dy = (int16_t)matrix[11];
+		obj->dmy = (int16_t)matrix[15];
+		return;
+	}
+	column = (uint32_t)(obj->start - obj->left) >> 3;
+	obj->first_x = obj->left + (int)(column << 3);
+	obj->step = obj->flip ? 0u - bytes : bytes;
+	obj->first_tile = obj->tile + column * obj->step +
+		(obj->flip ? ((obj->width >> 3) - 1) * bytes : 0);
+}
+
 /* Returns the objects that can be in the line. If OAM changes in each line, this
  * would be more work than to look at all objects: then it is all of them. */
 static const uint32_t *findObjects(obj_index *index, const uint16_t *entry,
-	uint32_t vcount)
+	uint32_t vcount, uint32_t control)
 {
 	static const uint32_t all[4] =
 		{ 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
 	int i;
 
-	if(memcmp(index->oam, entry, sizeof(index->oam)) != 0)
+	control &= OBJ_CONTROL;
+	if(index->control != control ||
+		memcmp(index->oam, entry, sizeof(index->oam)) != 0)
 	{
 		memcpy(index->oam, entry, sizeof(index->oam));
+		index->control = control;
 		index->valid = false;
 		return all;
 	}
 	if(!index->valid)
 	{
 		memset(index->lines, 0, sizeof(index->lines));
-		for(i = 0; i < 128; i++, entry += 4)
+		for(i = 0; i < 128; i++)
 		{
-			const uint32_t a0 = entry[0];
-			int line = a0 & 0xFF;
-			int end;
+			obj_pos *obj = &index->objects[i];
+			int line, end;
 
-			if((a0 & 0x0300) == 0x0200)
+			if((entry[i * 4] & 0x0300) == 0x0200)
 				continue;
-			end = line + (obj_sizes[a0 >> 14][entry[1] >> 14][1] <<
-				((a0 >> 9) & 1));
-			if(end > 256)
-			{
-				line = 0;
-				end -= 256;
-			}
+			findObject(obj, entry, i, control);
+			line = obj->top < 0 ? 0 : obj->top;
+			end = obj->top + (int)obj->field_height;
 			if(end > 160)
 				end = 160;
 			for(; line < end; line++)
@@ -8065,6 +8147,7 @@ static const uint32_t *findObjects(obj_index *index, const uint16_t *entry,
  * the time left to draw objects in the line: only the window is limited by it. */
 static void gfxDrawSprites(int renderer_idx, obj_line *line)
 {
+	obj_index *index;
 	const uint32_t *objects;
 	uint32_t found;
 	uint32_t control;
@@ -8078,7 +8161,6 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	uint32_t mosaicY;
 	int i;
 	int next = 0;            /* The object after the last one */
-	obj_pos obj;
 	INIT_RENDERER_CONTEXT(renderer_idx);
 
 	control = RENDERER_IO_REGISTERS[REG_DISPCNT];
@@ -8096,26 +8178,14 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 	if(windows)
 		memset(line->window, 0, sizeof(line->window));
 
-	obj.pixels = line->pixels;
-	obj.window = line->window;
-	obj.seen = line->seen[0];
-
-	objects = findObjects(&OBJ_INDEX, OAM_U16, vcount);
+	index = &OBJ_INDEX;
+	objects = findObjects(index, OAM_U16, vcount, control);
 	found = objects[0];
 	for(i = 0;; found &= found - 1)
 	{
-		const uint16_t *oam_entry;
-		uint32_t a0;
-		uint32_t mode;
-		uint32_t top;
-		uint32_t twice;
-		const uint8_t *size;
-		uint32_t a1, a2;
+		obj_pos *obj;
 		uint32_t row;
-		uint32_t field_width, field_height;
-		uint32_t bpp8;
-		uint32_t priority;
-		bool affine;
+		bool window;
 		int behind;
 		int cost;
 
@@ -8130,110 +8200,76 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 		budget -= 2 * (i - next);
 		next = i + 1;
 
-		oam_entry = OAM_U16 + i * 4;
-		a0 = oam_entry[0];
-		mode = (a0 >> 10) & 3;
-		top = a0 & 0xFF;
-		twice = (a0 >> 9) & 1;
-
-		/* twice without rotation disables the object */
-		if((a0 & 0x0300) == 0x0200)
+		obj = &index->objects[i];
+		if(!index->valid)
+		{
+			/* Most of them are not in the line */
+			const uint16_t *entry = OAM_U16 + i * 4;
+			const uint32_t a0 = entry[0];
+			const uint32_t height = (uint32_t)obj_sizes[a0 >> 14][entry[1] >> 14][1]
+				<< ((a0 >> 9) & 1);
+			row = vcount - (a0 & 0xFF);
+			if((a0 & 0xFF) + height > 256)
+				row += 256;
+			/* Without rotation the bit for twice the size disables it */
+			if((a0 & 0x0300) == 0x0200 || row >= height)
+			{
+				budget -= 2;
+				continue;
+			}
+			findObject(obj, OAM_U16, i, control);
+		}
+		if(obj->outside)
 		{
 			budget -= 2;
 			continue;
 		}
-
-		/* Most of the others are not in the line */
-		a1 = oam_entry[1];
-		size = obj_sizes[a0 >> 14][a1 >> 14];
-		field_height = (uint32_t)size[1] << twice;
-		row = vcount - top;
-		if(top + field_height > 256)
-			row += 256;
-		if(row >= field_height)
+		if(obj->unseen)
 		{
-			budget -= 2;
-			continue;
-		}
-
-		field_width = (uint32_t)size[0] << twice;
-		obj.left = a1 & 0x1FF;
-		if(obj.left + (int)field_width > 512)
-			obj.left -= 512;
-		if(obj.left >= 240)
-		{
-			budget -= 2;
-			continue;
-		}
-
-		affine = (a0 & 0x0100) != 0;
-		a2 = oam_entry[2];
-		obj.width = size[0];
-		obj.height = size[1];
-		obj.start = obj.left < 0 ? 0 : obj.left;
-		obj.end = obj.left + (int)field_width;
-		cost = obj.end - obj.start;
-		if(obj.end > 240)
-			obj.end = 240;
-
-		if((control & 7) > 2 && (a2 & 0x3FF) < 512)
-		{
-			budget -= affine ? 10 : 0;
+			budget -= obj->affine ? 10 : 0;
 			continue;
 		}
 
 		/* The lines of a step show the first one of it, or of the object */
-		if((a0 & 0x1000) && mode != 2)
+		row = vcount - (uint32_t)obj->top;
+		if(obj->mosaic)
 			row = (row > mosaicY) ? row - mosaicY : 0;
-
-		bpp8 = (a0 >> 13) & 1;
-		obj.tile = (a2 & ((bpp8 && !(control & 0x40)) ? 0x3FE : 0x3FF)) * 32;
-		obj.pitch = (control & 0x40) ? obj.width * (bpp8 ? 8 : 4) : 1024;
-
-		if(affine)
+		if(obj->affine)
 		{
-			const uint16_t *matrix = &OAM_U16[((a1 >> 9) & 0x1F) * 16];
-			const int middle = (int)(field_width >> 1);
-			int from_middle;
+			const int middle = (obj->field_height == obj->height) ?
+				(int)(obj->width >> 1) : (int)obj->width;
+			const int from_middle = (int)row - (int)(obj->field_height >> 1);
 
-			from_middle = (int)row - (int)(field_height >> 1);
-			obj.dx = (int16_t)matrix[3];
-			obj.dy = (int16_t)matrix[11];
-			obj.x = (int)(obj.width << 7) - middle * obj.dx +
-				from_middle * (int16_t)matrix[7];
-			obj.y = (int)(obj.height << 7) - middle * obj.dy +
-				from_middle * (int16_t)matrix[15];
+			obj->x = (int)(obj->width << 7) - middle * obj->dx +
+				from_middle * obj->dmx;
+			obj->y = (int)(obj->height << 7) - middle * obj->dy +
+				from_middle * obj->dmy;
 		}
 		else
-		{
-			if(a1 & 0x2000)
-				row = obj.height - 1 - row;
-			obj.row = row;
-			obj.flip = (a1 & 0x1000) != 0;
-		}
+			obj->row = obj->flip_y ? obj->height - 1 - row : row;
 
-		priority = (a2 >> 10) & 3;
-		obj.prio = (priority << 25) | (mode == 1 ? OBJ_SEMI : 0) |
-			((a0 & 0x1000) && mode != 2 ? 0 : OBJ_NO_MOSAIC);
-		obj.palette = &PAL_U16[bpp8 ? 256 : 256 + (a2 >> 12) * 16];
+		obj->palette = &PAL_U16[obj->colors];
+		window = obj->mode == 2;
+		cost = obj->cost;
 		behind = (mosaicX > 1) ? BEHIND_MOSAIC :
-			(lowest > priority + 1) ? BEHIND_OBJECTS : BEHIND_NONE;
+			(lowest > obj->priority + 1) ? BEHIND_OBJECTS : BEHIND_NONE;
 
-		if(mode == 2 && windows)
+		if(window && windows)
 		{
 			/* Stops where the time ends */
-			const int most = affine ? (budget - 8) / 2 : budget + 2;
-			if(cost > 240 - obj.start)
-				cost = 240 - obj.start;
+			const int most = obj->affine ? (budget - 8) / 2 : budget + 2;
+			obj->end = obj->stop;
+			if(cost > 240 - obj->start)
+				cost = 240 - obj->start;
 			if(budget <= 0 || most <= 0)
-				obj.end = obj.start;
-			else if(obj.end > obj.start + most)
-				obj.end = obj.start + most;
+				obj->end = obj->start;
+			else if(obj->end > obj->start + most)
+				obj->end = obj->start + most;
 		}
 
-		if(obj.end > obj.start && (mode != 2 || windows || behind))
+		if(obj->end > obj->start && (!window || windows || behind))
 		{
-			if(!cleared && (mode != 2 || behind))
+			if(!cleared && (!window || behind))
 			{
 				if(mosaicX > 1)
 					memset(line->pixels, -1, sizeof(line->pixels));
@@ -8242,21 +8278,20 @@ static void gfxDrawSprites(int renderer_idx, obj_line *line)
 				line->seen[OBJ_ALL][0] = line->seen[OBJ_ALL][31] = 0xFFFFFFFF;
 				cleared = true;
 			}
-			drawObj[mode == 2][behind][bpp8](&obj, affine);
+			drawObj[window][behind][obj->bpp8](line, obj);
 
-			if(mode != 2 || behind)
-				line->blocks[priority] |= (2u << ((obj.end - 1) >> 3)) -
-					(1u << (obj.start >> 3));
-			if(mode == 1)
+			if(!window || behind)
+				line->blocks[obj->priority] |= obj->blocks;
+			if(obj->mode == 1)
 				line->semi = true;
-			if(mode != 2)
+			if(!window)
 			{
-				mosaic = mosaic || (a0 & 0x1000) != 0;
-				if(lowest < priority + 1)
-					lowest = priority + 1;
+				mosaic = mosaic || obj->mosaic;
+				if(lowest < obj->priority + 1)
+					lowest = obj->priority + 1;
 			}
 		}
-		budget -= affine ? 10 + cost * 2 : cost;
+		budget -= (obj->affine ? 10 + cost * 2 : cost);
 	}
 
 	if(mosaicX > 1)
