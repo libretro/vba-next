@@ -6749,14 +6749,11 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 	{
 		const uint32_t tile = READ16LE(entry);
 		const uint32_t tile_row = (tile & 0x800) ? 7 - pos.row : pos.row;
-		uint32_t start = 0, end = 8, i, part;
+		/* Whether all of it is in the screen */
+		const bool whole = (uint32_t)x <= 232;
+		uint32_t i, part;
 
 		TEXT_NEXT(pos, column, entry);
-
-		if(x < 0)
-			start = 0 - x;
-		if(x > 232)
-			end = 240 - x;
 
 		if(bpp8)
 		{
@@ -6766,7 +6763,7 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 				uint32_t pixels = READ32LE(&data[(tile & 0x400) ? 4 - part : part]);
 				if(!pixels || (tile & 0x3FF) >= pos.end)
 					continue;
-				if(start == 0 && end == 8)
+				if(whole)
 				{
 					const mix_row row = mixRow(mix, x);
 					if(tile & 0x400)
@@ -6785,7 +6782,7 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 				{
 					const uint32_t color =
 						(pixels >> ((tile & 0x400) ? 24 - i * 8 : i * 8)) & 0xFF;
-					if(color && part + i >= start && part + i < end)
+					if(color && (uint32_t)(x + (int)(part + i)) < 240)
 						mixPixel(kind, windows, &line, x + part + i,
 							palette[color], bits, bit);
 				}
@@ -6798,7 +6795,7 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 			uint32_t pixels = READ32LE(data);
 			if(!pixels || (tile & 0x3FF) >= pos.end)
 				continue;
-			if(start == 0 && end == 8)
+			if(whole)
 			{
 				const mix_row row = mixRow(mix, x);
 				if(tile & 0x400)
@@ -6818,11 +6815,11 @@ static FORCE_INLINE void drawTextLine(const int kind, const int windows,
 			}
 			else
 			{
-				for(i = start; i < end; i++)
+				for(i = 0; i < 8; i++)
 				{
 					const uint32_t color =
 						(pixels >> ((tile & 0x400) ? 28 - i * 4 : i * 4)) & 0xF;
-					if(color)
+					if(color && (uint32_t)(x + (int)i) < 240)
 						mixPixel(kind, windows, &line, x + i, colors[color], bits, bit);
 				}
 			}
@@ -9054,6 +9051,10 @@ void ThreadedRendererStop(void)
 	#define GET_LINE_MIX (pix + PIX_BUFFER_SCREEN_WIDTH * R_VCOUNT)
 #endif
 
+#define FRONT_OBJECT(n) \
+	if(seen & (0xFU << ((n) * 4))) \
+		line[n] = (uint16_t)pixels[n]
+
 /* Paints the pixels of the line of objects that have a priority. semi are the bits
  * of semi-transparent ones. */
 static FORCE_INLINE void mixObjects(const int kind, const int windows,
@@ -9072,6 +9073,16 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 
 		if(!(blocks & 1))
 			continue;
+		if(kind == MIX_LINE && !windows)
+		{
+			const uint32_t *pixels = &obj->pixels[start];
+			uint16_t *line = &mix->line[start];
+			if(!seen)
+				continue;
+			FRONT_OBJECT(0); FRONT_OBJECT(1); FRONT_OBJECT(2); FRONT_OBJECT(3);
+			FRONT_OBJECT(4); FRONT_OBJECT(5); FRONT_OBJECT(6); FRONT_OBJECT(7);
+			continue;
+		}
 		for(x = start; seen; seen >>= 4, x++)
 		{
 			uint32_t pixel;
@@ -9100,10 +9111,6 @@ static FORCE_INLINE void mixObjects(const int kind, const int windows,
 }
 
 /* The same from front to back */
-#define FRONT_OBJECT(n) \
-	if(seen & (0xFU << ((n) * 4))) \
-		line[n] = (uint16_t)pixels[n]
-
 static FORCE_INLINE void frontObjects(mix_line *mix, const obj_line *obj,
 	uint32_t priority)
 {
