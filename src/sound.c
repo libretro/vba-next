@@ -2427,3 +2427,76 @@ void soundReadGameMem(const uint8_t **in_data, int version)
 	/*End of SGCNT0_H */
 }
 
+/* The samples of a call of process_sound_tick_fn (536 at 32 kHz), and those after
+ * them that a change of the amplitude reaches */
+#define MIXER_SAMPLES 560
+#define MIXER_VALUES  17
+#define MIXER_MAGIC   0x3158494D
+
+unsigned soundMixerSize(void)
+{
+	return MIXER_VALUES * sizeof(int32_t) +
+		BUFS_SIZE * MIXER_SAMPLES * sizeof(int32_t);
+}
+
+void soundSaveMixer(uint8_t **data)
+{
+	int32_t values[MIXER_VALUES];
+	int i, n = 0;
+
+	values[n++] = MIXER_MAGIC;
+	values[n++] = (int32_t)soundSampleRate;
+	for ( i = 0; i < BUFS_SIZE; i++ )
+	{
+		values[n++] = (int32_t)bufs_buffer[i].offset_;
+		values[n++] = bufs_buffer[i].reader_accum_;
+	}
+	for ( i = 0; i < OSC_COUNT; i++ )
+		values[n++] = gb_apu.oscs[i]->last_amp;
+	for ( i = 0; i < 2; i++ )
+	{
+		values[n++] = pcm[i].pcm.last_amp;
+		values[n++] = pcm[i].pcm.last_time;
+	}
+	values[n++] = gb_apu.last_time;
+	utilWriteMem( data, values, sizeof(values) );
+	for ( i = 0; i < BUFS_SIZE; i++ )
+		utilWriteMem( data, bufs_buffer[i].buffer_,
+			MIXER_SAMPLES * sizeof(int32_t) );
+}
+
+void soundReadMixer(const uint8_t *data, size_t size)
+{
+	int32_t values[MIXER_VALUES];
+	int i, n = 2;
+
+	if ( size < soundMixerSize() )
+		return;
+	utilReadMem( values, &data, sizeof(values) );
+	/* Between frames there is less than a whole sample left. */
+	if ( values[0] != MIXER_MAGIC || values[1] != soundSampleRate )
+		return;
+	for ( i = 0; i < BUFS_SIZE; i++ )
+		if ( (uint32_t)values[2 + i * 2] >> BLIP_BUFFER_ACCURACY )
+			return;
+	if ( values[MIXER_VALUES - 1] < 0 ||
+		values[MIXER_VALUES - 1] > SOUND_CLOCK_TICKS )
+		return;
+
+	for ( i = 0; i < BUFS_SIZE; i++ )
+	{
+		bufs_buffer[i].offset_       = (uint32_t)values[n++];
+		bufs_buffer[i].reader_accum_ = values[n++];
+	}
+	for ( i = 0; i < OSC_COUNT; i++ )
+		gb_apu.oscs[i]->last_amp = values[n++];
+	for ( i = 0; i < 2; i++ )
+	{
+		pcm[i].pcm.last_amp  = values[n++];
+		pcm[i].pcm.last_time = values[n++];
+	}
+	gb_apu.last_time = values[n++];
+	for ( i = 0; i < BUFS_SIZE; i++ )
+		utilReadMem( bufs_buffer[i].buffer_, &data,
+			MIXER_SAMPLES * sizeof(int32_t) );
+}

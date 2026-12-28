@@ -8746,6 +8746,7 @@ unsigned CPUWriteState(uint8_t* data, unsigned size)
 	flashSaveGameMem(&data);
 	soundSaveGameMem(&data);
 	rtcSaveGameMem(&data);
+	soundSaveMixer(&data);
 
 	return (ptrdiff_t)data - (ptrdiff_t)orig;
 }
@@ -10113,6 +10114,8 @@ bool CPUReadState(const uint8_t* data, unsigned size)
 	flashReadGameMem(&data, version);
 	soundReadGameMem(&data, version);
 	rtcReadGameMem(&data);
+	if (data < data_end)
+		soundReadMixer(data, (size_t)(data_end - data));
 
 	#undef BOUNDS_CHECK
 

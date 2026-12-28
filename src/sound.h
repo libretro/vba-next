@@ -1,6 +1,7 @@
 #ifndef SOUND_H
 #define SOUND_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,6 +25,12 @@ void soundTimerOverflow( int which );
 void process_sound_tick_fn (void);
 void soundSaveGameMem(uint8_t **data);
 void soundReadGameMem(const uint8_t **data, int version);
+/* What the mixer has not given out yet, for the sound to go on after a state is
+ * loaded as if nothing had happened. It is at the end of states, after all that
+ * older versions read, and older states do not have it. */
+unsigned soundMixerSize(void);
+void soundSaveMixer(uint8_t **data);
+void soundReadMixer(const uint8_t *data, size_t size);
 
 extern int SOUND_CLOCK_TICKS;   /* Number of 16.8 MHz clocks between calls to soundTick() */
 extern int soundTicks;          /* Number of 16.8 MHz clocks until soundTick() will be called */
