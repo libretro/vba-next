@@ -716,7 +716,8 @@ int main(void)
       { "windows, mode 0",              0,  12, 1, 1 },
       { "windows, mode 1",              1,  12, 1, 1 },
       { "windows, mode 2",              2,  12, 1, 1 },
-      { "windows, mode 4",              4,  12, 1, 1 }
+      { "windows, mode 4",              4,  12, 1, 1 },
+      { "windows over more objects",    0,  40, 1, 1 }
    };
    int failed = 0;
    u32 i, scene, x;

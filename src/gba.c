@@ -6598,6 +6598,8 @@ typedef struct
 	/* For MIX_FRONT: 4 bits for each pixel, that are set if it is painted. There
 	 * are 8 pixels in each one, and one more at both sides of the line. */
 	uint32_t covered[32];
+	uint32_t waiting[32];    /* Those that are painted and blend with what is below.
+	                          * They do not count as covered until they have. */
 } mix_line;
 
 /* What is painted: the line of the picture, the pixels on top, these with the
@@ -6610,6 +6612,8 @@ typedef struct
 #define MIX_FADE  4
 /* The line of the picture from front to back: only pixels that are not covered */
 #define MIX_FRONT 5
+/* The same, and pixels that wait blend with this one if it is a 2nd target */
+#define MIX_FRONT_BLEND 6
 
 /* The pixels from some place in the line */
 typedef struct
@@ -6673,6 +6677,22 @@ static FORCE_INLINE void frontPixel(mix_line *mix, uint32_t x, uint32_t color)
 		return;
 	*covered |= pixel;
 	mix->line[x] = (uint16_t)color;
+}
+
+/* The same for MIX_FRONT_BLEND */
+static FORCE_INLINE void frontBlendPixel(mix_line *mix, uint32_t x,
+	uint32_t color, uint32_t second)
+{
+	uint32_t *covered = &mix->covered[(x + 8) >> 3];
+	const uint32_t pixel = 0xFU << ((x & 7) * 4);
+	if(*covered & pixel)
+		return;
+	*covered |= pixel;
+	if(!(mix->waiting[(x + 8) >> 3] & pixel))
+		mix->line[x] = (uint16_t)color;
+	else if(second)
+		mix->line[x] = (uint16_t)gfxAlphaBlend(mix->line[x], color, mix->blend_a,
+			mix->blend_b);
 }
 
 /* The place of a line in the map of a text background */
@@ -6842,6 +6862,9 @@ static FORCE_INLINE void drawTextMosaic(const int kind, const int windows,
 		if(color && kind == MIX_FRONT)
 			for(; x < end; x++)
 				frontPixel(mix, x, palette[color]);
+		else if(color && kind == MIX_FRONT_BLEND)
+			for(; x < end; x++)
+				frontBlendPixel(mix, x, palette[color], bits);
 		else if(color)
 			for(; x < end; x++)
 				mixPixel(kind, windows, &line, x, palette[color], bits, bit);
@@ -6858,21 +6881,33 @@ static FORCE_INLINE void drawTextMosaic(const int kind, const int windows,
 	if(seen & (0xFU << ((n) * 4))) \
 		line[n] = palette[data[(n) ^ flip]]
 
-static FORCE_INLINE void drawTextFront(const int bpp8, const int last, mix_line *mix,
-	const text_pos *at, int x, const uint16_t *palette)
+/* Pixels that wait blend with those of a 2nd target */
+#define BLEND_PIXEL(n, color) \
+	if(under & (0xFU << ((n) * 4))) \
+		line[n] = (uint16_t)gfxAlphaBlend(line[n], color, blend_a, blend_b)
+#define BLEND_PIXEL4(n) BLEND_PIXEL(n, colors[(pixels >> ((n) * 4)) & 0xF])
+#define BLEND_PIXEL8(n) BLEND_PIXEL(n, palette[data[(n) ^ flip]])
+
+static FORCE_INLINE void drawTextFront(const int bpp8, const int last,
+	const int blend, mix_line *mix, const text_pos *at, int x,
+	const uint16_t *palette, uint32_t second)
 {
+	const uint32_t blend_a = mix->blend_a;
+	const uint32_t blend_b = mix->blend_b;
+	uint32_t *waiting = &mix->waiting[(x + 8) >> 3];
 	const text_pos pos = *at;
 	const uint32_t shift = ((x + 8) & 7) * 4;
 	uint32_t *covered = &mix->covered[(x + 8) >> 3];
 	uint32_t column = pos.column;
 	const uint16_t *entry = TEXT_ENTRY(pos, column);
 
-	for(; x < 240; x += 8, covered++)
+	for(; x < 240; x += 8, covered++, waiting++)
 	{
 		const uint32_t tile = READ16LE(entry);
 		const uint32_t tile_row = (tile & 0x800) ? 7 - pos.row : pos.row;
 		uint16_t *line = mix->line + x;
 		uint32_t above, seen;
+		uint32_t under = 0;
 
 		TEXT_NEXT(pos, column, entry);
 		if((tile & 0x3FF) >= pos.end)
@@ -6893,6 +6928,19 @@ static FORCE_INLINE void drawTextFront(const int bpp8, const int last, mix_line 
 			{
 				covered[0] |= seen << shift;
 				covered[1] |= (seen >> 1) >> (31 - shift);
+			}
+			if(blend)
+			{
+				under = (waiting[0] >> shift) | ((waiting[1] << 1) << (31 - shift));
+				under &= seen & ~above;
+				above |= under;
+				if(!second)
+					under = 0;
+			}
+			if(blend && under)
+			{
+				BLEND_PIXEL8(0); BLEND_PIXEL8(1); BLEND_PIXEL8(2); BLEND_PIXEL8(3);
+				BLEND_PIXEL8(4); BLEND_PIXEL8(5); BLEND_PIXEL8(6); BLEND_PIXEL8(7);
 			}
 			seen &= ~above;
 			FRONT_PIXEL8(0); FRONT_PIXEL8(1); FRONT_PIXEL8(2); FRONT_PIXEL8(3);
@@ -6920,6 +6968,19 @@ static FORCE_INLINE void drawTextFront(const int bpp8, const int last, mix_line 
 			{
 				covered[0] |= seen << shift;
 				covered[1] |= (seen >> 1) >> (31 - shift);
+			}
+			if(blend)
+			{
+				under = (waiting[0] >> shift) | ((waiting[1] << 1) << (31 - shift));
+				under &= seen & ~above;
+				above |= under;
+				if(!second)
+					under = 0;
+			}
+			if(blend && under)
+			{
+				BLEND_PIXEL4(0); BLEND_PIXEL4(1); BLEND_PIXEL4(2); BLEND_PIXEL4(3);
+				BLEND_PIXEL4(4); BLEND_PIXEL4(5); BLEND_PIXEL4(6); BLEND_PIXEL4(7);
 			}
 			if((seen & ~above) == 0xFFFFFFFF)
 			{
@@ -6956,11 +7017,25 @@ static void drawText50(mix_line *mix, const text_pos *pos, uint32_t xofs,
 		drawTextMosaic(MIX_FRONT, 0, mix, pos, xofs, mosaicX, bpp8, palette, bits,
 			bit);
 	else if(bpp8)
-		drawTextFront(1, 0, mix, pos, 0 - (int)xofs, palette);
+		drawTextFront(1, 0, 0, mix, pos, 0 - (int)xofs, palette, 0);
 	else if(bits)
-		drawTextFront(0, 1, mix, pos, 0 - (int)xofs, palette);
+		drawTextFront(0, 1, 0, mix, pos, 0 - (int)xofs, palette, 0);
 	else
-		drawTextFront(0, 0, mix, pos, 0 - (int)xofs, palette);
+		drawTextFront(0, 0, 0, mix, pos, 0 - (int)xofs, palette, 0);
+}
+
+/* bits is set if it is a 2nd target */
+static void drawText60(mix_line *mix, const text_pos *pos, uint32_t xofs,
+	uint32_t mosaicX, bool bpp8, const uint16_t *palette, uint32_t bits,
+	uint32_t bit)
+{
+	if(mosaicX > 1)
+		drawTextMosaic(MIX_FRONT_BLEND, 0, mix, pos, xofs, mosaicX, bpp8, palette,
+			bits, bit);
+	else if(bpp8)
+		drawTextFront(1, 0, 1, mix, pos, 0 - (int)xofs, palette, bits);
+	else
+		drawTextFront(0, 0, 1, mix, pos, 0 - (int)xofs, palette, bits);
 }
 
 #define DRAW_TEXT(kind, windows) \
@@ -6994,13 +7069,14 @@ typedef void (*draw_text_t)(mix_line *mix, const text_pos *pos,
 	uint32_t xofs, uint32_t mosaicX, bool bpp8, const uint16_t *palette,
 	uint32_t bits, uint32_t bit);
 
-static const draw_text_t drawText[6][2] = {
+static const draw_text_t drawText[7][2] = {
 	{ drawText00, drawText01 },
 	{ drawText10, drawText11 },
 	{ drawText20, drawText21 },
 	{ drawText30, drawText31 },
 	{ drawText40, drawText41 },
-	{ drawText50, NULL }
+	{ drawText50, NULL },
+	{ drawText60, NULL }
 };
 
 static void gfxDrawTextScreen(int layer, int renderer_idx, mix_line *mix,
@@ -9014,6 +9090,47 @@ static FORCE_INLINE void frontObjects(mix_line *mix, const obj_line *obj,
 	}
 }
 
+/* The same for MIX_FRONT_BLEND, also if some of them are semi-transparent: these
+ * wait for what is below, and with first the others that effects can change do. */
+static void frontBlendObjects(mix_line *mix, const obj_line *obj,
+	uint32_t priority, const uint32_t *effects, bool first, bool second)
+{
+	uint32_t blocks = obj->blocks[priority];
+	uint32_t block;
+
+	for(block = 1; blocks; block++, blocks >>= 1)
+	{
+		const uint32_t seen = obj->seen[priority][block];
+		const uint32_t *pixels = &obj->pixels[block * 8 - 8];
+		uint16_t *line = &mix->line[block * 8 - 8];
+		uint32_t top = seen & ~mix->covered[block];
+		uint32_t under = top & mix->waiting[block];
+		uint32_t wait;
+		uint32_t x;
+
+		if(!(blocks & 1) || !top)
+			continue;
+		mix->covered[block] |= top;
+		top &= ~under;
+		wait = first ? top & effects[block] : 0;
+		if(second)
+			for(x = 0; under; x++, under >>= 4)
+				if(under & 1)
+					line[x] = (uint16_t)gfxAlphaBlend(line[x], pixels[x],
+						mix->blend_a, mix->blend_b);
+		for(x = 0; top; x++, top >>= 4)
+		{
+			if(!(top & 1))
+				continue;
+			line[x] = (uint16_t)pixels[x];
+			if(pixels[x] & OBJ_SEMI)
+				wait |= 0xFU << (x * 4);
+		}
+		mix->waiting[block] |= wait;
+		mix->covered[block] &= ~wait;
+	}
+}
+
 /* Whether the line is within a window vertically */
 static bool inWindowY(uint32_t vcount, uint32_t v)
 {
@@ -9179,8 +9296,17 @@ typedef struct
 	uint32_t hidden[32];
 } front_windows;
 
-static NO_INLINE void hideLayer(front_windows *front, uint32_t *covered,
-	uint32_t bit)
+/* What changes the color of layers that are painted from front to back */
+typedef struct
+{
+	uint32_t first;          /* The layers that blend, or that change their */
+	bool fade;               /* brightness if this is set */
+	uint32_t second;         /* What they blend with */
+	bool semi;               /* Whether there are semi-transparent objects */
+} front_effect;
+
+/* The pixels where windows do not enable a layer, or effects */
+static void hiddenBits(const front_windows *front, uint32_t bit, uint32_t *bits)
 {
 	const line_windows *win = front->win;
 	const uint32_t outside = (win->outside & bit) ? 0 : 0xFFFFFFFF;
@@ -9194,25 +9320,89 @@ static NO_INLINE void hideLayer(front_windows *front, uint32_t *covered,
 		uint32_t hidden = outside;
 		for(i = 0; i < win->count; i++)
 			hidden ^= (hidden ^ inside[i]) & front->in[i][x];
-		front->hidden[x] = hidden;
-		front->covered[x] = covered[x];
-		covered[x] |= hidden;
+		bits[x] = hidden;
 	}
 }
 
-static NO_INLINE void showLayer(const front_windows *front, uint32_t *covered)
+static NO_INLINE void hideLayer(front_windows *front, mix_line *mix, uint32_t bit)
+{
+	int x;
+	hiddenBits(front, bit, front->hidden);
+	for(x = 1; x <= 30; x++)
+	{
+		front->covered[x] = mix->covered[x];
+		mix->covered[x] |= front->hidden[x];
+	}
+}
+
+static NO_INLINE void showLayer(const front_windows *front, mix_line *mix)
 {
 	int x;
 	for(x = 1; x <= 30; x++)
-		covered[x] = front->covered[x] | (covered[x] & ~front->hidden[x]);
+		mix->covered[x] = front->covered[x] | (mix->covered[x] & ~front->hidden[x]);
 }
 
-/* Paints a line without effects from front to back. With more than one background a
- * part of them is covered, and this skips what is. It is only worth it for text
- * backgrounds. */
-static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mix,
-	const obj_line *obj, const line_windows *win)
+/* The pixels that were painted since before wait if effects change them, except
+ * those that waited already. */
+static void waitFront(mix_line *mix, const uint32_t *before,
+	const uint32_t *effects, bool fade)
 {
+	int x;
+	for(x = 1; x <= 30; x++)
+	{
+		const uint32_t added = mix->covered[x] & ~before[x] & effects[x] &
+			~mix->waiting[x];
+		mix->waiting[x] |= added;
+		/* Nothing below changes these */
+		if(!fade)
+			mix->covered[x] &= ~added;
+	}
+}
+
+/* Whether some pixels still wait */
+static bool stillWaiting(const mix_line *mix)
+{
+	uint32_t any = 0;
+	int x;
+	for(x = 1; x <= 30; x++)
+		any |= mix->waiting[x] & ~mix->covered[x];
+	return any != 0;
+}
+
+/* The pixels that still wait at the end blend with the backdrop, or change their
+ * brightness. */
+static void finishFront(mix_line *mix, const front_effect *effect,
+	const uint32_t *effects, uint32_t backdrop)
+{
+	int block, x;
+	for(block = 1; block <= 30; block++)
+	{
+		uint16_t *line = &mix->line[block * 8 - 8];
+		uint32_t waiting = mix->waiting[block];
+		if(!effect->fade)
+			waiting &= ~mix->covered[block];
+		else if(effect->first & (1 << 5))
+			waiting |= ~mix->covered[block] & effects[block];
+		for(x = 0; waiting; x++, waiting >>= 4)
+			if(waiting & 1)
+				line[x] = (uint16_t)(effect->fade ?
+					gfxFade(line[x], mix->fade_a, mix->fade_b) :
+					gfxAlphaBlend(line[x], backdrop, mix->blend_a, mix->blend_b));
+	}
+}
+
+/* Paints a line from front to back. With more than one background a part of them is
+ * covered, and this skips what is. It is only worth it for text backgrounds. Pixels
+ * that blend wait for the one that is below them, and those that change their
+ * brightness for the end. */
+static FORCE_INLINE void paintFrontLine(const int changes, int renderer_idx,
+	uint32_t layers, mix_line *mix, const obj_line *obj, const line_windows *win,
+	const front_effect *effect)
+{
+	const uint32_t first = changes ? effect->first : 0;
+	uint32_t effects[32];    /* The pixels where windows enable them */
+	uint32_t before[32];
+	bool waiting = false;    /* Whether some of them can wait to blend */
 	/* The layers that windows hide a part of */
 	const uint32_t hidden = win->count ? ~(uint32_t)win->all : 0;
 	front_windows front;
@@ -9225,11 +9415,22 @@ static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mi
 		mix->line[x] = (uint16_t)backdrop;
 	memset(mix->covered, 0, sizeof(mix->covered));
 	mix->covered[0] = mix->covered[31] = 0xFFFFFFFF;
-	if(hidden & (layers | LayerMask_OBJ))
+	if(changes)
+	{
+		memset(mix->waiting, 0, sizeof(mix->waiting));
+		memset(effects, -1, sizeof(effects));
+	}
+	if(hidden & (layers | LayerMask_OBJ | (first ? LayerMask_SFX : 0)))
 	{
 		front.win = win;
 		for(x = 0; x < win->count; x++)
 			windowBits(win->in[x], front.in[x]);
+		if(first && (hidden & LayerMask_SFX))
+		{
+			hiddenBits(&front, LayerMask_SFX, effects);
+			for(x = 1; x <= 30; x++)
+				effects[x] = ~effects[x];
+		}
 	}
 
 	for(priority = 0; priority < 4; priority++)
@@ -9237,10 +9438,23 @@ static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mi
 		if(obj->blocks[priority])
 		{
 			if(hidden & LayerMask_OBJ)
-				hideLayer(&front, mix->covered, LayerMask_OBJ);
-			frontObjects(mix, obj, priority);
+				hideLayer(&front, mix, LayerMask_OBJ);
+			if(changes && (waiting || effect->semi))
+				frontBlendObjects(mix, obj, priority, effects,
+					(first & LayerMask_OBJ) != 0,
+					(effect->second & LayerMask_OBJ) != 0);
+			else
+			{
+				if(first & LayerMask_OBJ)
+					memcpy(before, mix->covered, sizeof(before));
+				frontObjects(mix, obj, priority);
+				if(first & LayerMask_OBJ)
+					waitFront(mix, before, effects, effect->fade);
+			}
 			if(hidden & LayerMask_OBJ)
-				showLayer(&front, mix->covered);
+				showLayer(&front, mix);
+			if(changes)
+				waiting = !effect->fade && stillWaiting(mix);
 		}
 		for(layer = Layer_BG0; layer <= Layer_BG3; layer++)
 		{
@@ -9249,13 +9463,39 @@ static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mi
 				continue;
 			layers &= ~(1 << layer);
 			if(hidden & (1 << layer))
-				hideLayer(&front, mix->covered, 1 << layer);
-			gfxDrawTextScreen(layer, renderer_idx, mix, MIX_FRONT, false,
-				!layers && !(obj->blocks[1] | obj->blocks[2] | obj->blocks[3]));
+				hideLayer(&front, mix, 1 << layer);
+			if(first & (1 << layer))
+				memcpy(before, mix->covered, sizeof(before));
+			if(changes && waiting)
+				gfxDrawTextScreen(layer, renderer_idx, mix, MIX_FRONT_BLEND, false,
+					effect->second & (1 << layer));
+			else
+				gfxDrawTextScreen(layer, renderer_idx, mix, MIX_FRONT, false,
+					!layers && !first &&
+					!(obj->blocks[1] | obj->blocks[2] | obj->blocks[3]));
+			if(first & (1 << layer))
+				waitFront(mix, before, effects, effect->fade);
 			if(hidden & (1 << layer))
-				showLayer(&front, mix->covered);
+				showLayer(&front, mix);
+			if(changes)
+				waiting = !effect->fade && stillWaiting(mix);
 		}
 	}
+	if(changes && (effect->fade || (waiting && (effect->second & (1 << 5)))))
+		finishFront(mix, effect, effects, backdrop);
+}
+
+static NO_INLINE void paintFront(int renderer_idx, uint32_t layers, mix_line *mix,
+	const obj_line *obj, const line_windows *win)
+{
+	paintFrontLine(0, renderer_idx, layers, mix, obj, win, NULL);
+}
+
+static NO_INLINE void paintFrontEffect(int renderer_idx, uint32_t layers,
+	mix_line *mix, const obj_line *obj, const line_windows *win,
+	const front_effect *effect)
+{
+	paintFrontLine(1, renderer_idx, layers, mix, obj, win, effect);
 }
 
 /*
@@ -9285,6 +9525,7 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	uint32_t blending = 0;   /* The layers that blend, or some of their pixels */
 	uint32_t fading = 0;     /* The layers that change their brightness */
 	bool early = false;      /* Whether they blend when they are painted */
+	front_effect change;     /* All of it for paintFront */
 	bool semi;
 	bool front;              /* Whether it is painted from front to back */
 	bool mixed = false;
@@ -9389,12 +9630,22 @@ static void gfxDrawLine(int renderer_idx, int mode, int type)
 	}
 
 	mix.line = lineMix;
-	front = !affine && (layers & (layers - 1)) != 0 && !mixed && !fading;
+	/* Not if some layers blend and others change their brightness */
+	front = !affine && (mixed ? effect < SpecialEffect_Brightness_Increase :
+		(fading || (layers & (layers - 1)) != 0));
+	change.first = fading ? fading : mixed ? targets & ~(1 << 5) : 0;
+	change.fade = fading != 0;
+	change.second = mixed ? RENDERER_BLDMOD >> 8 : 0;
+	change.semi = mixed && semi;
 	if(windows && (!front || fade))
 		gfxDrawWindows(&win, mix.mask);
 	if(front)
 	{
-		paintFront(renderer_idx, layers, &mix, &obj, &win);
+		if(change.first || change.semi)
+			paintFrontEffect(renderer_idx, layers, &mix, &obj, &win, &change);
+		else
+			paintFront(renderer_idx, layers, &mix, &obj, &win);
+		mixed = false;
 		goto painted;
 	}
 	backdrop = PAL_U16[0] | bits[5];
