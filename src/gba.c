@@ -8918,16 +8918,23 @@ static void applyCartridgeOverride(char* code) {
 
 static void CPULoadRomGeneric(uint8_t *whereToLoad)
 {
-	int i;
+	int i, start, size;
    char cartridgeCode[4];
    uint16_t *temp;
 
 	temp = (uint16_t *)(rom+((romSize+1)&~1));
 
-	for(i = (romSize+1)&~1; i < 0x2000000; i+=2)
+	/* This repeats after each 128 KB. */
+	start = (romSize+1)&~1;
+	for(i = start; i < start + 0x20000 && i < 0x2000000; i+=2)
    {
 		WRITE16LE(temp, (i >> 1) & 0xFFFF);
 		temp++;
+	}
+	for(; i < 0x2000000; i += size)
+	{
+		size = (0x2000000 - i < 0x20000) ? 0x2000000 - i : 0x20000;
+		memcpy(rom + i, rom + i - 0x20000, size);
 	}
 
 	/*load cartridge code */
