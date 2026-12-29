@@ -1071,7 +1071,7 @@ unreadable:
 			if (cpuDmaRunning || ((bus.reg[15].I - cpuDmaPC) == (armState ? 4 : 2))) {
 				value = cpuDmaLast & 0xFFFF;
 			} else {
-				int param = bus.reg[15].I;
+				uint32_t param = bus.reg[15].I;
 				if(armState)
 					param += (address & 2);
 				value = CPUReadHalfWordQuick(param);
@@ -1423,18 +1423,25 @@ static INLINE int16_t fast_cos(uint8_t val)
 
 static void BIOS_ArcTan (void)
 {
-	int32_t i = bus.reg[0].I;
-	int32_t a =  -((i * i) >> 14);
-	int32_t b = ((0xA9 * a) >> 14) + 0x390;
-	b = ((b * a) >> 14) + 0x91C;
-	b = ((b * a) >> 14) + 0xFB6;
-	b = ((b * a) >> 14) + 0x16AA;
-	b = ((b * a) >> 14) + 0x2081;
-	b = ((b * a) >> 14) + 0x3651;
-	b = ((b * a) >> 14) + 0xA2F9;
-   bus.reg[0].I = (i * b) >> 16;
+	/* The products wrap at 32 bits. */
+	uint32_t i = bus.reg[0].I;
+	uint32_t a = (uint32_t)-((int32_t)(i * i) >> 14);
+	uint32_t b = ((int32_t)(0xA9 * a) >> 14) + 0x390;
+	b = ((int32_t)(b * a) >> 14) + 0x91C;
+	b = ((int32_t)(b * a) >> 14) + 0xFB6;
+	b = ((int32_t)(b * a) >> 14) + 0x16AA;
+	b = ((int32_t)(b * a) >> 14) + 0x2081;
+	b = ((int32_t)(b * a) >> 14) + 0x3651;
+	b = ((int32_t)(b * a) >> 14) + 0xA2F9;
+   bus.reg[0].I = (int32_t)(i * b) >> 16;
    bus.reg[1].I = a;
    bus.reg[3].I = b;
+}
+
+/* It leaves 0x80000000 as it is. */
+static INLINE int32_t bios_abs(int32_t value)
+{
+	return (value < 0) ? (int32_t)(0 - (uint32_t)value) : value;
 }
 
 static void BIOS_Div (void)
@@ -1448,7 +1455,7 @@ static void BIOS_Div (void)
 		bus.reg[0].I = number / denom;
 		bus.reg[1].I = number % denom;
 		temp         = (int32_t)bus.reg[0].I;
-		bus.reg[3].I = temp < 0 ? (uint32_t)-temp : (uint32_t)temp;
+		bus.reg[3].I = bios_abs(temp);
 	}
 }
 
@@ -1465,10 +1472,12 @@ static void BIOS_ArcTan2 (void)
 			res = ((y>>16) & 0x8000) + 0x4000;
 		else
 		{
-			if ((abs(x) > abs(y)) || ((abs(x) == abs(y)) && (!((x<0) && (y<0)))))
+			const int32_t size_x = bios_abs(x);
+			const int32_t size_y = bios_abs(y);
+			if ((size_x > size_y) || ((size_x == size_y) && (!((x<0) && (y<0)))))
 			{
 				bus.reg[1].I = x;
-				bus.reg[0].I = y << 14;
+				bus.reg[0].I = (uint32_t)y << 14;
 				BIOS_Div();
 				BIOS_ArcTan();
 				if (x < 0)
@@ -1478,7 +1487,7 @@ static void BIOS_ArcTan2 (void)
 			}
 			else
 			{
-				bus.reg[0].I = x << 14;
+				bus.reg[0].I = (uint32_t)x << 14;
 				BIOS_Div();
 				BIOS_ArcTan();
 				res = (0x4000 + ((y>>16) & 0x8000)) - bus.reg[0].I;
@@ -1568,7 +1577,7 @@ static void BIOS_BgAffineSet (void)
 
 	for(i = 0; i < num && i < AFFINE_SETS; i++)
 	{
-		int32_t cy;
+		uint32_t cy;
 		int16_t dispx;
 		int16_t dispy;
 		int16_t rx;
@@ -1580,9 +1589,9 @@ static void BIOS_BgAffineSet (void)
 		int16_t dmx;
 		int16_t dy;
 		int16_t dmy;
-		int32_t startx;
-		int32_t starty;
-		int32_t cx = CPUReadMemory(src);
+		uint32_t startx;
+		uint32_t starty;
+		uint32_t cx = CPUReadMemory(src);
 		src+=4;
 		cy = CPUReadMemory(src);
 		src+=4;
@@ -2592,11 +2601,11 @@ static const uint32_t midikey_micro_neg[256] =
 
 static INLINE uint32_t bios_midikey2freq(uint32_t freq, uint32_t key, uint32_t fineadj)
 {
-   int32_t  P   = (180 - (int32_t)key) * 256 - (int32_t)fineadj;
-   int32_t  oct = (P >= 0) ? (P / 3072) : -(((-P) + 3071) / 3072); /* floor div */
-   int32_t  rem = P - oct * 3072;                                  /* [0, 3072) */
-   uint32_t a   = (uint32_t)rem >> 8;                              /* 0..11     */
-   uint32_t b   = (uint32_t)rem & 255;                            /* 0..255    */
+   int32_t  P   = (int32_t)((180 - key) * 256 - fineadj);
+   int32_t  oct = (P >= 0) ? (P / 3072) : -1 - (-1 - P) / 3072;    /* floor div */
+   uint32_t rem = (uint32_t)P - (uint32_t)oct * 3072;              /* [0, 3072) */
+   uint32_t a   = rem >> 8;                                        /* 0..11     */
+   uint32_t b   = rem & 255;                                      /* 0..255    */
    uint32_t fracQ24;
    uint64_t val;
    int32_t  sh;
@@ -2607,6 +2616,8 @@ static INLINE uint32_t bios_midikey2freq(uint32_t freq, uint32_t key, uint32_t f
    val     = (uint64_t)freq * fracQ24;                            /* Q24 */
    sh      = 24 + oct;                                            /* result = val >> sh */
 
+   if (sh >= 64)
+      return 0;
    if (sh >= 0)
    {
       uint64_t result = val >> sh; /* truncate toward zero, matching old (int) cast */

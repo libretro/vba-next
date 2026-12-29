@@ -1832,8 +1832,8 @@ static INLINE void stereo_buffer_mixer_read_pairs( int16_t* out, int count )
 	{
 		int offset;
 		const int32_t* side_buf;
-		int32_t side_accum;
-		int32_t center_accum;
+		uint32_t side_accum;
+		uint32_t center_accum;
 		--buf;
 		--outtemp;
 
@@ -1844,9 +1844,9 @@ static INLINE void stereo_buffer_mixer_read_pairs( int16_t* out, int count )
 		offset = -count;
 		do
 		{
-			int s = (center_accum + side_accum + (1 << 13)) >> 14;
-			side_accum   += side_buf   [offset] - (side_accum   >> 9);
-			center_accum += center_buf [offset] - (center_accum >> 9);
+			int s = (int32_t)(center_accum + side_accum + (1 << 13)) >> 14;
+			side_accum   += side_buf   [offset] - ((int32_t)side_accum   >> 9);
+			center_accum += center_buf [offset] - ((int32_t)center_accum >> 9);
 			if ( s < -0x8000 || 0x7FFF < s )
 				s = (s >> 24) ^ 0x7FFF;
 
@@ -1859,8 +1859,8 @@ static INLINE void stereo_buffer_mixer_read_pairs( int16_t* out, int count )
 	{
 		int offset;
 		const int32_t* side_buf;
-		int32_t side_accum;
-		int32_t center_accum;
+		uint32_t side_accum;
+		uint32_t center_accum;
 		--buf;
 		--outtemp;
 
@@ -1871,9 +1871,9 @@ static INLINE void stereo_buffer_mixer_read_pairs( int16_t* out, int count )
 		offset = -count;
 		do
 		{
-			int s = (center_accum + side_accum + (1 << 13)) >> 14;
-			side_accum   += side_buf   [offset] - (side_accum   >> 9);
-			center_accum += center_buf [offset] - (center_accum >> 9);
+			int s = (int32_t)(center_accum + side_accum + (1 << 13)) >> 14;
+			side_accum   += side_buf   [offset] - ((int32_t)side_accum   >> 9);
+			center_accum += center_buf [offset] - ((int32_t)center_accum >> 9);
 			if ( s < -0x8000 || 0x7FFF < s )
 				s = (s >> 24) ^ 0x7FFF;
 
