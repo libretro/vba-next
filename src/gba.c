@@ -11939,6 +11939,7 @@ void CPULoop (void)
 {
 	int clockTicks;
 	bool framedone;
+	bool soundDue = false;
 	int timerOverflow = 0;
 	int ticks = 300000;
 
@@ -12068,6 +12069,7 @@ updateLoop:
 						}
 #endif
 		            	framedone = true;
+		            	soundDue = true;
 		        	}
 
 					UPDATE_REG(0x04, io_registers[REG_DISPSTAT]);
@@ -12147,10 +12149,11 @@ updateLoop:
 			/* if sound is disabled, so in stop state, soundTick will just produce */
 			/* mute sound */
 			soundTicks -= clockTicks;
-			if(!soundTicks)
+			if(!soundTicks || soundDue)
 			{
+				/* The sound of a frame goes out with it. */
 				process_sound_tick_fn();
-				soundTicks += SOUND_CLOCK_TICKS;
+				soundDue = false;
 			}
 
 			if(!stopState) {
@@ -12264,7 +12267,7 @@ updateLoop:
 			{
 				/* The next call goes on with a DMA that takes longer than a frame.
 				 * Those for the sound may never end, if a timer is too fast. */
-				if(ticks <= 0)
+				if(ticks <= 0 || framedone)
 				{
 					if(remainingTicks > 0)
 						cpuDmaTicksToUpdate += remainingTicks;

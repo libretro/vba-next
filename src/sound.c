@@ -2183,28 +2183,29 @@ void process_sound_tick_fn (void)
 {
 	long avail;
 	int numSamples;
+	const int elapsed = SOUND_CLOCK_TICKS - soundTicks;
 	const long max_samples = (long)(sizeof(soundFinalWave) / sizeof(soundFinalWave[0]));
 	/* Run sound hardware to present */
-	pcm[0].pcm.last_time -= SOUND_CLOCK_TICKS;
+	pcm[0].pcm.last_time -= elapsed;
 	if ( pcm[0].pcm.last_time < -2048 )
 		pcm[0].pcm.last_time = -2048;
 
-	pcm[1].pcm.last_time -= SOUND_CLOCK_TICKS;
+	pcm[1].pcm.last_time -= elapsed;
 	if ( pcm[1].pcm.last_time < -2048 )
 		pcm[1].pcm.last_time = -2048;
 
 	/* Emulates sound hardware up to a specified time, ends current time
 	frame, then starts a new frame at time 0 */
 
-	if(SOUND_CLOCK_TICKS > gb_apu.last_time)
-		gb_apu_run_until_( SOUND_CLOCK_TICKS );
+	if(elapsed > gb_apu.last_time)
+		gb_apu_run_until_( elapsed );
 
-	gb_apu.frame_time -= SOUND_CLOCK_TICKS;
-	gb_apu.last_time -= SOUND_CLOCK_TICKS;
+	gb_apu.frame_time -= elapsed;
+	gb_apu.last_time -= elapsed;
 
-	bufs_buffer[2].offset_ += SOUND_CLOCK_TICKS * bufs_buffer[2].factor_;
-	bufs_buffer[1].offset_ += SOUND_CLOCK_TICKS * bufs_buffer[1].factor_;
-	bufs_buffer[0].offset_ += SOUND_CLOCK_TICKS * bufs_buffer[0].factor_;
+	bufs_buffer[2].offset_ += elapsed * bufs_buffer[2].factor_;
+	bufs_buffer[1].offset_ += elapsed * bufs_buffer[1].factor_;
+	bufs_buffer[0].offset_ += elapsed * bufs_buffer[0].factor_;
 
 
 	/* dump all the samples available */
@@ -2214,6 +2215,8 @@ void process_sound_tick_fn (void)
 		avail = max_samples;
 	numSamples = stereo_buffer_read_samples( (int16_t*) soundFinalWave, avail);
 	systemOnWriteDataToSoundBuffer(soundFinalWave, numSamples);
+
+	soundTicks = SOUND_CLOCK_TICKS;
 }
 
 static void apply_muting (void)
