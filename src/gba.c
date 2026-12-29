@@ -10644,12 +10644,10 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 	{
 		case 0x00: /* DISPCNT */
 			{
-				bool change;
 				uint16_t changeBGon;
 				if((value & 7) > 5) /* display modes 6,7 are prohibited - keep prior mode */
 					value = (value & ~7) | (io_registers[REG_DISPCNT] & 7);
 
-				change = (0 != ((io_registers[REG_DISPCNT] ^ value) & 0x80));
 				changeBGon = ((~io_registers[REG_DISPCNT]) & value) & 0x0F00; /* these layers are being activated */
 
 				{ uint16_t _v = (value & 0xFFF7); io_registers[REG_DISPCNT] = _v; UPDATE_REG(0x00, _v); }
@@ -10663,16 +10661,6 @@ void CPUUpdateRegister(uint32_t address, uint16_t value)
 				}
 
 				windowOn = (graphics.layerEnable & 0x6000) ? true : false;
-				if(change && !((value & 0x80)))
-				{
-					if(!(io_registers[REG_DISPSTAT] & 1))
-					{
-						graphics.lcdTicks = 1008;
-						{ uint16_t _v = (io_registers[REG_DISPSTAT]) & (0xFFFC); io_registers[REG_DISPSTAT] = _v; UPDATE_REG(0x04, _v); }
-						CPUCompareVCOUNT();
-					}
-				}
-
 				CPUUpdateRender();
 
 				break;
