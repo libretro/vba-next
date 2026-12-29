@@ -40,12 +40,41 @@ static const unsigned long eeprom_code[] = {
    0xe3847102UL, 0xe58070dcUL, 0xe12fff1eUL
 };
 
+/* Turns the forced blank on and off 0x200000 times. */
+static const unsigned long blank_code[] = {
+   0xe3a00301UL, 0xe3a02602UL, 0xe3a01080UL, 0xe1c010b0UL,
+   0xe3a01000UL, 0xe1c010b0UL, 0xe2522001UL, 0x1afffff9UL,
+   0xeafffffeUL
+};
+
+/* A DMA from ROM to EWRAM that takes more than three frames, again and again. */
+static const unsigned long dma_code[] = {
+   0xe3a00301UL, 0xe3a01302UL, 0xe58010d4UL, 0xe3a01402UL,
+   0xe58010d8UL, 0xe3a01321UL, 0xe58010dcUL, 0xeafffff8UL
+};
+
+/* Calls ArcTan, ArcTan2, MidiKey2Freq (the last time with a key that is far too low,
+ * so that the result is 0)
+ * and BgAffineSet with values that overflow, puts the last result in EWRAM, and reads with ldrh r5, [pc, r1]!, which leaves the PC where nothing is. */
+static const unsigned long bus_code[] = {
+   0xe3a00102UL, 0xe3e01000UL, 0xef090000UL, 0xe3a00102UL,
+   0xe3e01000UL, 0xef0a0000UL, 0xe3a00302UL, 0xe2800b01UL,
+   0xe3a01402UL, 0xe3a02b02UL, 0xef0e0000UL, 0xe3a00302UL,
+   0xe3a01000UL, 0xe3a0247fUL, 0xef1f0000UL, 0xe3a00302UL,
+   0xe3a01102UL, 0xe3a02000UL, 0xef1f0000UL, 0xe3a00302UL,
+   0xe2800b01UL, 0xe3e01b3fUL, 0xe3a02000UL, 0xef1f0000UL,
+   0xe3a04402UL, 0xe5840000UL, 0xe3a01102UL, 0xe1bf50b1UL,
+   0xeafffffeUL
+};
+
 static unsigned char image[IMAGE_SIZE];
 static unsigned char *state, *state2, *changed;
 static short samples[2][MAX_SAMPLES];
 static size_t sample_count[2];
 static int recording = -1;
 static unsigned long picture;
+static unsigned long pictures;
+static unsigned long heard;     /* Pairs of samples */
 static unsigned long seed = 1;
 
 static unsigned long rnd(unsigned long n)
@@ -70,6 +99,7 @@ static void video_cb(const void *data, unsigned width, unsigned height,
    unsigned x, y;
    if (!data)
       return;
+   pictures++;
    for (y = 0; y < height; y++)
       for (x = 0; x < width * 2; x++)
          picture = (picture * 33 +
@@ -85,6 +115,7 @@ static bool environ_cb(unsigned cmd, void *data)
 static size_t audio_batch_cb(const int16_t *data, size_t frames)
 {
    size_t i;
+   heard += (unsigned long)frames;
    if (recording >= 0)
       for (i = 0; i < frames * 2; i++)
          if (sample_count[recording] < MAX_SAMPLES)
@@ -253,6 +284,47 @@ static int check_eeprom(void)
    return result(save[0x1FF8] == 0xBF && i == 8, "the last block of the EEPROM");
 }
 
+/* That each call of retro_run gives one picture, and the sound of one frame */
+static int check_frames(const unsigned long *code, size_t words, const char *name)
+{
+   int ok, i;
+
+   if (!load_code(code, words))
+      return result(0, name);
+   for (i = 0, ok = 1; i < FRAMES; i++)
+   {
+      pictures = 0;
+      heard    = 0;
+      run(1);
+      /* The first one starts in the middle of a frame */
+      if (pictures != 1 || (heard < 535 && i) || heard > 536)
+         ok = 0;
+   }
+   return result(ok, name);
+}
+
+/* That the sound of a frame comes with its picture, and not with the next one */
+static int check_sound_time(void)
+{
+   if (!load_code(sound_code, TIMER_WORD + 1))
+      return result(0, "load the sound program");
+   heard = 0;
+   run(1);
+   return result(heard > 0, "sound in the first frame");
+}
+
+static int check_bus(void)
+{
+   const unsigned char *ram;
+
+   if (!load_code(bus_code, sizeof(bus_code) / sizeof(bus_code[0])))
+      return result(0, "load the program for the BIOS calls");
+   run(2);
+   ram = (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   return result(!(ram[0] | ram[1] | ram[2] | ram[3]),
+         "BIOS calls and a read from where nothing is");
+}
+
 int main(void)
 {
    unsigned long fast[sizeof(sound_code) / sizeof(sound_code[0])];
@@ -292,6 +364,13 @@ int main(void)
    failed += result(1, "damaged states");
 
    failed += check_eeprom();
+   failed += check_bus();
+   failed += check_sound_time();
+   failed += check_frames(sound_code, TIMER_WORD + 1, "one picture and its sound");
+   failed += check_frames(dma_code, sizeof(dma_code) / sizeof(dma_code[0]),
+         "a DMA of more than three frames");
+   failed += check_frames(blank_code, sizeof(blank_code) / sizeof(blank_code[0]),
+         "a forced blank that goes on and off");
 
    /* A timer that overflows in each cycle: the DMA for its samples takes longer */
    memcpy(fast, sound_code, sizeof(fast));
