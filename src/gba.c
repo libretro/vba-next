@@ -1887,6 +1887,9 @@ static void BIOS_Diff16bitUnFilter (void)
 	}
 }
 
+/* The most bytes of a tree: a walk past them has no end */
+#define HUFFMAN_TREE 512
+
 static void BIOS_HuffUnComp (void)
 {
 	uint8_t treeSize;
@@ -1938,6 +1941,8 @@ static void BIOS_HuffUnComp (void)
 				pos++;
 			else
 				pos += (((currentNode & 0x3F)+1)<<1);
+			if(pos >= HUFFMAN_TREE)
+				return;
 
 			if(data & mask) {
 				/* right */
@@ -1985,6 +1990,8 @@ static void BIOS_HuffUnComp (void)
 				pos++;
 			else
 				pos += (((currentNode & 0x3F)+1)<<1);
+			if(pos >= HUFFMAN_TREE)
+				return;
 
 			if((data & mask)) {
 				/* right */

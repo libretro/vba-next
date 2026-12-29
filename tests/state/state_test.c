@@ -67,6 +67,12 @@ static const unsigned long bus_code[] = {
    0xeafffffeUL
 };
 
+/* Unpacks with a Huffman tree of zeros, which has no end, over a word that is not 0 */
+static const unsigned long tree_code[] = {
+   0xe3a00402UL, 0xe3a01f4aUL, 0xe5801000UL, 0xe2801b02UL,
+   0xe5811000UL, 0xef130000UL, 0xeafffffeUL
+};
+
 static unsigned char image[IMAGE_SIZE];
 static unsigned char *state, *state2, *changed;
 static short samples[2][MAX_SAMPLES];
@@ -325,6 +331,18 @@ static int check_bus(void)
          "BIOS calls and a read from where nothing is");
 }
 
+static int check_tree(void)
+{
+   const unsigned char *ram;
+
+   if (!load_code(tree_code, sizeof(tree_code) / sizeof(tree_code[0])))
+      return result(0, "load the program with the tree");
+   run(1);
+   ram = (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   return result(ram[0x800] || ram[0x801] || ram[0x802] || ram[0x803],
+         "a Huffman tree without an end");
+}
+
 int main(void)
 {
    unsigned long fast[sizeof(sound_code) / sizeof(sound_code[0])];
@@ -365,6 +383,7 @@ int main(void)
 
    failed += check_eeprom();
    failed += check_bus();
+   failed += check_tree();
    failed += check_sound_time();
    failed += check_frames(sound_code, TIMER_WORD + 1, "one picture and its sound");
    failed += check_frames(dma_code, sizeof(dma_code) / sizeof(dma_code[0]),
